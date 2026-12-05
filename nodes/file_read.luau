@@ -20,13 +20,9 @@ return {
         return { text = text, ok = true }
     end,
     ui = function(inputs, state, fields)
-        local list = {}
-
-        if inputs.path == nil then
-            table.insert(list, { type = "text", value = "path", size = 10, color = "#96969a" })
-            table.insert(list, { type = "text_input", key = "path", value = fields.path or "" })
-        end
-
-        return list
+        return {
+            { type = "text", value = "path", size = 10, color = "#96969a" },
+            { type = "file_input", key = "path", mode = "open", value = fields.path or "" },
+        }
     end,
 }

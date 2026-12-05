@@ -1,4 +1,8 @@
+use std::sync::Arc;
+
 use mlua::{Table, Value as LuaValue};
+
+use crate::luau::Bytes;
 
 pub const GAP: f64 = 4.0;
 pub const PAD: f64 = 6.0;
@@ -8,8 +12,21 @@ pub const DEFAULT_SPACER: f64 = 8.0;
 pub const BAR_HEIGHT: f64 = 10.0;
 pub const INPUT_HEIGHT: f64 = 20.0;
 pub const UNKNOWN_HEIGHT: f64 = 16.0;
+pub const FILE_BUTTON_WIDTH: f64 = 26.0;
 
 const LINE_SPACING: f64 = 1.35;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMode {
+    Open,
+    Save,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageSource {
+    Path(String),
+    Bytes(Arc<Vec<u8>>),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Element {
@@ -26,7 +43,7 @@ pub enum Element {
         height: f64,
     },
     Image {
-        source: String,
+        source: ImageSource,
         height: f64,
         width: Option<f64>,
     },
@@ -44,6 +61,11 @@ pub enum Element {
         key: String,
         value: String,
     },
+    FileInput {
+        key: String,
+        value: String,
+        mode: FileMode,
+    },
     Unknown {
         kind: String,
     },
@@ -59,7 +81,9 @@ impl Element {
             Self::Image { height, .. } => *height,
             Self::Row { children } => children.iter().map(Self::height).fold(0.0, f64::max),
             Self::Column { children } => stack_height(children),
-            Self::TextInput { .. } | Self::NumberInput { .. } => INPUT_HEIGHT,
+            Self::TextInput { .. } | Self::NumberInput { .. } | Self::FileInput { .. } => {
+                INPUT_HEIGHT
+            }
             Self::Unknown { .. } => UNKNOWN_HEIGHT,
         }
     }
@@ -129,7 +153,7 @@ fn from_table(table: &Table) -> Element {
             height: number(table, "height").unwrap_or(DEFAULT_SPACER),
         },
         "image" => Element::Image {
-            source: string(table, "source").unwrap_or_default(),
+            source: image_source(table),
             height: number(table, "height").unwrap_or(DEFAULT_IMAGE_HEIGHT),
             width: number(table, "width"),
         },
@@ -147,9 +171,40 @@ fn from_table(table: &Table) -> Element {
             key: string(table, "key").unwrap_or_default(),
             value: text_of(table, "value"),
         },
+        "file_input" => Element::FileInput {
+            key: string(table, "key").unwrap_or_default(),
+            value: text_of(table, "value"),
+            mode: match string(table, "mode").as_deref() {
+                Some("save") => FileMode::Save,
+                _ => FileMode::Open,
+            },
+        },
         other => Element::Unknown {
             kind: other.to_owned(),
         },
+    }
+}
+
+fn image_source(table: &Table) -> ImageSource {
+    let bytes = table
+        .get::<Option<LuaValue>>("bytes")
+        .ok()
+        .flatten()
+        .and_then(|value| bytes_of(&value));
+
+    match bytes {
+        Some(bytes) => ImageSource::Bytes(bytes),
+        None => ImageSource::Path(string(table, "source").unwrap_or_default()),
+    }
+}
+
+pub fn bytes_of(value: &LuaValue) -> Option<Arc<Vec<u8>>> {
+    match value {
+        LuaValue::UserData(data) => data
+            .borrow::<Bytes>()
+            .ok()
+            .map(|bytes| Arc::clone(&bytes.0)),
+        _ => None,
     }
 }
 
@@ -318,11 +373,37 @@ mod tests {
         assert_eq!(
             elements,
             vec![Element::Image {
-                source: "assets/a.png".to_owned(),
+                source: ImageSource::Path("assets/a.png".to_owned()),
                 height: 64.0,
                 width: Some(32.0),
             }]
         );
+    }
+
+    #[test]
+    fn an_image_can_be_built_from_raw_bytes() {
+        let lua = Lua::new();
+        let bytes = lua
+            .create_any_userdata(Bytes::new(vec![1, 2, 3]))
+            .expect("userdata");
+        let table = lua.create_table().expect("table");
+        table.set("type", "image").expect("type");
+        table.set("height", 40).expect("height");
+        table.set("bytes", bytes).expect("bytes");
+
+        let elements = from_lua(&LuaValue::Table(table));
+
+        match elements {
+            Element::Image {
+                source: ImageSource::Bytes(data),
+                height,
+                ..
+            } => {
+                assert_eq!(data.as_slice(), &[1, 2, 3]);
+                assert_eq!(height, 40.0);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -348,6 +429,30 @@ mod tests {
         );
         assert_eq!(elements[0].height(), INPUT_HEIGHT);
         assert_eq!(elements[1].height(), INPUT_HEIGHT);
+    }
+
+    #[test]
+    fn a_file_input_keeps_its_mode() {
+        let elements = list(
+            r#"{ { type = "file_input", key = "path", value = "a.txt", mode = "save" },
+                 { type = "file_input", key = "other" } }"#,
+        );
+
+        assert_eq!(
+            elements[0],
+            Element::FileInput {
+                key: "path".to_owned(),
+                value: "a.txt".to_owned(),
+                mode: FileMode::Save,
+            }
+        );
+        assert!(matches!(
+            &elements[1],
+            Element::FileInput {
+                mode: FileMode::Open,
+                ..
+            }
+        ));
     }
 
     #[test]

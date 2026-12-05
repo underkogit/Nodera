@@ -1,21 +1,30 @@
 use egui::{CursorIcon, Key, Popup, PopupCloseBehavior, Response};
+use rust_i18n::t;
 
-use super::state::{CanvasState, DragMode};
+use super::state::{CanvasState, DragMode, snap};
 use super::transform::CanvasTransform;
-use crate::graph::{Graph, PortKind};
+use crate::graph::{Graph, HANDLE_REACH, Handle, Node, NodeId, PortKind};
+use crate::history::History;
 use crate::nodes::NodeRegistry;
+
+pub struct Scene<'a> {
+    pub registry: &'a NodeRegistry,
+    pub fields: &'a crate::project::Fields,
+    pub overlays: &'a [egui::Rect],
+}
 
 pub fn handle_interaction(
     state: &mut CanvasState,
     graph: &mut Graph,
-    registry: &NodeRegistry,
+    scene: &Scene<'_>,
+    history: &mut History,
     ui: &mut egui::Ui,
     response: &Response,
     transform: &CanvasTransform,
-    overlays: &[egui::Rect],
 ) {
     let port_tolerance = state.world_tolerance(10.0);
     let link_tolerance = state.world_tolerance(6.0);
+    let handle_reach = state.world_tolerance(HANDLE_REACH);
     let hovered = response.hover_pos().map(|pos| (pos, transform.to_world(pos)));
 
     match hovered {
@@ -23,7 +32,7 @@ pub fn handle_interaction(
             state.mouse_world = world;
 
             if response.double_clicked() {
-                open_source(graph, registry, world);
+                open_source(graph, scene.registry, world);
             }
 
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -32,19 +41,24 @@ pub fn handle_interaction(
             }
 
             state.hovered_port = graph.port_at(world, port_tolerance);
-            state.hovered_link = match state.hovered_port {
+            state.hovered_handle = match state.hovered_port {
                 Some(_) => None,
-                None => graph.link_at(world, link_tolerance),
+                None => graph.handle_at(world, handle_reach),
+            };
+            state.hovered_link = match (state.hovered_port, state.hovered_handle) {
+                (Some(_), _) | (_, Some(_)) => None,
+                _ => graph.link_at(world, link_tolerance),
             };
         }
         None => {
             state.mouse_world = (f64::NAN, f64::NAN);
             state.hovered_port = None;
+            state.hovered_handle = None;
             state.hovered_link = None;
         }
     }
 
-    node_menu(state, graph, registry, response);
+    node_menu(state, graph, scene, history, response);
 
     let Some((_, world)) = hovered else {
         update_cursor(state, ui, response);
@@ -58,27 +72,65 @@ pub fn handle_interaction(
     }
 
     let on_overlay = hovered
-        .is_some_and(|(point, _)| overlays.iter().any(|rect| rect.contains(point)));
+        .is_some_and(|(point, _)| scene.overlays.iter().any(|rect| rect.contains(point)));
+    let shift = ui.input(|i| i.modifiers.shift);
+    let (pressed, released, delete) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+        )
+    });
+    let editing = pressed || released || delete || response.dragged();
 
-    if ui.input(|i| i.pointer.primary_pressed()) && !on_overlay {
-        begin_drag(state, graph, world, port_tolerance, link_tolerance);
-    }
+    if editing {
+        let touched = pressed || released || delete;
+        let before = touched.then(|| snapshot(graph, scene.registry, scene.fields));
 
-    if ui.input(|i| i.pointer.primary_released()) && !on_overlay {
-        finish_drag(state, graph, world, port_tolerance);
-    }
+        if pressed && !on_overlay {
+            begin_drag(
+                state,
+                graph,
+                world,
+                port_tolerance,
+                link_tolerance,
+                handle_reach,
+                shift,
+            );
 
-    if response.dragged() && !on_overlay {
-        apply_drag(state, graph, response.drag_delta(), world);
-    }
+            if matches!(
+                state.drag,
+                DragMode::MoveNodes { .. } | DragMode::ResizeNode { .. }
+            ) && let Some(earlier) = &before
+            {
+                state.pending = Some(earlier.clone());
+            }
+        }
 
-    if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
-        && let Some(id) = state.selected.take()
-    {
-        graph.remove_node(id);
+        if released && !on_overlay {
+            finish_drag(state, graph, world, port_tolerance);
+        }
+
+        if response.dragged() && !on_overlay {
+            apply_drag(state, graph, response.drag_delta(), world);
+        }
+
+        if delete {
+            remove_selection(state, graph);
+        }
+
+        if state.drag.is_idle()
+            && let Some(earlier) = state.pending.take().or(before)
+        {
+            history.record(&earlier, &snapshot(graph, scene.registry, scene.fields));
+        }
     }
 
     update_cursor(state, ui, response);
+}
+
+pub fn snapshot(graph: &Graph, registry: &NodeRegistry, fields: &crate::project::Fields) -> String {
+    crate::project::to_string(graph, registry, fields).unwrap_or_default()
 }
 
 pub(super) fn source_path(
@@ -101,7 +153,7 @@ fn open_source(graph: &Graph, registry: &NodeRegistry, world: (f64, f64)) {
     launch(script);
 }
 
-fn open_node_source(graph: &Graph, registry: &NodeRegistry, id: crate::graph::NodeId) {
+fn open_node_source(graph: &Graph, registry: &NodeRegistry, id: NodeId) {
     let Some(node) = graph.node(id) else {
         return;
     };
@@ -113,8 +165,12 @@ fn open_node_source(graph: &Graph, registry: &NodeRegistry, id: crate::graph::No
 }
 
 fn launch(script: std::path::PathBuf) {
+    if !script.is_file() {
+        return;
+    }
+
     let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "", ""])
+        .args(["/c", "start", ""])
         .arg(script)
         .spawn();
 }
@@ -122,7 +178,8 @@ fn launch(script: std::path::PathBuf) {
 fn node_menu(
     state: &mut CanvasState,
     graph: &mut Graph,
-    registry: &NodeRegistry,
+    scene: &Scene<'_>,
+    history: &mut History,
     response: &Response,
 ) {
     if response.secondary_clicked() {
@@ -147,27 +204,35 @@ fn node_menu(
             ui.set_min_width(230.0);
 
             if let (Some(id), Some(title)) = (subject, subject_title) {
-                if script_of(registry, graph.node(id).map(|node| node.kind).unwrap_or_default())
+                if script_of(
+                    scene.registry,
+                    graph.node(id).map(|node| node.kind).unwrap_or_default(),
+                )
                     .is_some()
-                    && ui.button(format!("Open source \"{title}\"")).clicked()
+                    && ui
+                        .button(t!("canvas.open_source", title = title.as_str()))
+                        .clicked()
                 {
                     source = Some(id);
                     ui.close();
                 }
 
-                if ui.button(format!("Delete \"{title}\"")).clicked() {
+                if ui
+                    .button(t!("canvas.delete", title = title.as_str()))
+                    .clicked()
+                {
                     remove = Some(id);
                     ui.close();
                 }
                 ui.separator();
             }
 
-            ui.label(egui::RichText::new("Add node").strong());
-            picked = super::palette::render(ui, registry, &mut state.palette_filter);
+            ui.label(egui::RichText::new(t!("canvas.add_node")).strong());
+            picked = super::palette::render(ui, scene.registry, &mut state.palette_filter);
 
             ui.separator();
             ui.label(
-                egui::RichText::new(format!("Graph nodes ({})", graph.nodes.len())).strong(),
+                egui::RichText::new(t!("canvas.graph_nodes", count = graph.nodes.len())).strong(),
             );
 
             for node in graph.nodes.iter().rev().take(12) {
@@ -178,7 +243,9 @@ fn node_menu(
             }
 
             if graph.nodes.len() > 12 {
-                ui.label(egui::RichText::new(format!("+{} more", graph.nodes.len() - 12)).weak());
+                ui.label(
+                    egui::RichText::new(t!("canvas.more", count = graph.nodes.len() - 12)).weak(),
+                );
             }
         });
 
@@ -189,22 +256,27 @@ fn node_menu(
     }
 
     if let Some(kind) = picked {
-        if let Some(id) = registry.instantiate(graph, kind, world) {
-            state.selected = Some(id);
+        let before = snapshot(graph, scene.registry, scene.fields);
+
+        if let Some(id) = scene.registry.instantiate(graph, kind, world) {
+            state.select_only(id);
+            history.record(&before, &snapshot(graph, scene.registry, scene.fields));
         }
     }
 
     if let Some(id) = remove {
+        let before = snapshot(graph, scene.registry, scene.fields);
         graph.remove_node(id);
-        state.selected = None;
+        state.selection.retain(|current| *current != id);
+        history.record(&before, &snapshot(graph, scene.registry, scene.fields));
     }
 
     if let Some(id) = source {
-        open_node_source(graph, registry, id);
+        open_node_source(graph, scene.registry, id);
     }
 
     if let Some(id) = focus {
-        state.selected = Some(id);
+        state.select_only(id);
     }
 }
 
@@ -214,6 +286,8 @@ fn begin_drag(
     world: (f64, f64),
     port_tolerance: f64,
     link_tolerance: f64,
+    handle_reach: f64,
+    shift: bool,
 ) {
     if let Some(port) = graph.port_at(world, port_tolerance) {
         state.drag = DragMode::NewLink {
@@ -223,15 +297,42 @@ fn begin_drag(
         return;
     }
 
-    if let Some(id) = graph.node_at(world) {
-        let grab = graph
-            .node(id)
-            .map(|node| (world.0 - node.position.0, world.1 - node.position.1))
-            .unwrap_or((0.0, 0.0));
-
+    if let Some((id, handle)) = graph.handle_at(world, handle_reach) {
+        state.select_only(id);
         graph.bring_to_front(id);
-        state.selected = Some(id);
-        state.drag = DragMode::MoveNode { node: id, grab };
+
+        let start = graph.node(id).map(Node::bounds).unwrap_or_default();
+
+        state.drag = DragMode::ResizeNode {
+            id,
+            handle,
+            origin: world,
+            start,
+        };
+        return;
+    }
+
+    if let Some(id) = graph.node_at(world) {
+        if shift {
+            state.toggle(id);
+        } else if !state.is_selected(id) {
+            state.select_only(id);
+        }
+
+        for selected in state.selected_ids().to_vec() {
+            graph.bring_to_front(selected);
+        }
+
+        let start = state
+            .selection
+            .iter()
+            .filter_map(|id| graph.node(*id).map(|node| (*id, node.position)))
+            .collect();
+
+        state.drag = DragMode::MoveNodes {
+            origin: world,
+            start,
+        };
         return;
     }
 
@@ -241,8 +342,14 @@ fn begin_drag(
         return;
     }
 
-    state.selected = None;
-    state.drag = DragMode::Pan;
+    if !shift {
+        state.selection.clear();
+    }
+
+    state.drag = DragMode::Select {
+        origin: world,
+        cursor: world,
+    };
 }
 
 fn finish_drag(state: &mut CanvasState, graph: &mut Graph, world: (f64, f64), tolerance: f64) {
@@ -256,38 +363,98 @@ fn finish_drag(state: &mut CanvasState, graph: &mut Graph, world: (f64, f64), to
         graph.connect(output, input);
     }
 
+    if let Some((min_x, min_y, max_x, max_y)) = state.drag.selection_box() {
+        let picked: Vec<NodeId> = graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                let (nx, ny, nxx, nyy) = node.bounds();
+                nx <= max_x && nxx >= min_x && ny <= max_y && nyy >= min_y
+            })
+            .map(|node| node.id)
+            .collect();
+
+        for id in picked {
+            if !state.is_selected(id) {
+                state.selection.push(id);
+            }
+        }
+    }
+
     state.drag = DragMode::None;
 }
 
-fn apply_drag(
-    state: &mut CanvasState,
-    graph: &mut Graph,
-    delta: egui::Vec2,
-    world: (f64, f64),
-) {
+fn apply_drag(state: &mut CanvasState, graph: &mut Graph, delta: egui::Vec2, world: (f64, f64)) {
     if state.drag == DragMode::Pan {
         state.offset += delta;
         return;
     }
 
+    let snap_position = state.snap_position;
+    let snap_size = state.snap_size;
+
     match &mut state.drag {
-        DragMode::MoveNode { node, grab } => {
-            if let Some(target) = graph.node_mut(*node) {
-                target.position = (world.0 - grab.0, world.1 - grab.1);
+        DragMode::MoveNodes { origin, start } => {
+            let shift = (world.0 - origin.0, world.1 - origin.1);
+            let moves: Vec<(NodeId, (f64, f64))> = start
+                .iter()
+                .map(|(id, from)| {
+                    let moved = (from.0 + shift.0, from.1 + shift.1);
+                    let moved = if snap_position {
+                        (snap(moved.0), snap(moved.1))
+                    } else {
+                        moved
+                    };
+
+                    (*id, moved)
+                })
+                .collect();
+
+            for (id, position) in moves {
+                if let Some(node) = graph.node_mut(id) {
+                    node.position = position;
+                }
+            }
+        }
+        DragMode::ResizeNode {
+            id,
+            handle,
+            origin,
+            start,
+        } => {
+            let delta = (world.0 - origin.0, world.1 - origin.1);
+
+            if let Some(node) = graph.node_mut(*id) {
+                node.resize_from(*handle, *start, delta, snap_size);
             }
         }
         DragMode::NewLink { cursor, .. } => *cursor = world,
+        DragMode::Select { cursor, .. } => *cursor = world,
         DragMode::Pan | DragMode::None => {}
+    }
+}
+
+fn remove_selection(state: &mut CanvasState, graph: &mut Graph) {
+    if !state.has_selection() {
+        return;
+    }
+
+    for id in state.selection.drain(..) {
+        graph.remove_node(id);
     }
 }
 
 fn update_cursor(state: &CanvasState, ui: &mut egui::Ui, response: &Response) {
     let icon = match state.drag {
-        DragMode::Pan | DragMode::MoveNode { .. } => CursorIcon::Grabbing,
+        DragMode::Pan | DragMode::MoveNodes { .. } => CursorIcon::Grabbing,
+        DragMode::ResizeNode { handle, .. } => resize_cursor(handle),
+        DragMode::Select { .. } => CursorIcon::Crosshair,
         DragMode::NewLink { .. } => CursorIcon::Crosshair,
         DragMode::None => {
             if state.hovered_port.is_some() {
                 CursorIcon::PointingHand
+            } else if let Some((_, handle)) = state.hovered_handle {
+                resize_cursor(handle)
             } else if response.dragged() {
                 CursorIcon::Grabbing
             } else if state.hovered_link.is_some() {
@@ -299,4 +466,19 @@ fn update_cursor(state: &CanvasState, ui: &mut egui::Ui, response: &Response) {
     };
 
     ui.ctx().set_cursor_icon(icon);
+}
+
+fn resize_cursor(handle: Handle) -> CursorIcon {
+    match (handle.west() || handle.east(), handle.north() || handle.south()) {
+        (true, true) => {
+            if handle.west() == handle.north() {
+                CursorIcon::ResizeNwSe
+            } else {
+                CursorIcon::ResizeNeSw
+            }
+        }
+        (true, false) => CursorIcon::ResizeHorizontal,
+        (false, true) => CursorIcon::ResizeVertical,
+        (false, false) => CursorIcon::Default,
+    }
 }

@@ -1,8 +1,8 @@
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 
 use super::textures::Textures;
-use super::transform::CanvasTransform;
-use crate::elements::{self, Element};
+use super::transform::{self, CanvasTransform};
+use crate::elements::{self, Element, ImageSource};
 use crate::graph::Node;
 
 const TEXT: Color32 = Color32::from_rgb(215, 215, 220);
@@ -10,14 +10,17 @@ const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
 const BODY_FILL: Color32 = Color32::from_rgb(26, 26, 30);
 const TRACK: Color32 = Color32::from_rgb(48, 48, 56);
 const BAR: Color32 = Color32::from_rgb(120, 170, 255);
-const MIN_TEXT_PX: f32 = 6.0;
 
 pub struct Placement<'a> {
     pub element: &'a Element,
     pub rect: Rect,
 }
 
-pub fn layout<'a>(node: &Node, elements: &'a [Element], transform: &CanvasTransform) -> Vec<Placement<'a>> {
+pub fn layout<'a>(
+    node: &Node,
+    elements: &'a [Element],
+    transform: &CanvasTransform,
+) -> Vec<Placement<'a>> {
     let mut placed = Vec::new();
 
     if !elements.is_empty()
@@ -49,7 +52,13 @@ pub fn draw(
     clipped.rect_filled(area, 3.0 * transform.scale, BODY_FILL);
 
     for placement in layout(node, elements, transform) {
-        draw_element(&clipped, transform, placement.element, placement.rect, textures);
+        draw_element(
+            &clipped,
+            transform,
+            placement.element,
+            placement.rect,
+            textures,
+        );
     }
 }
 
@@ -61,9 +70,9 @@ fn body_area(transform: &CanvasTransform, node: &Node) -> Option<Rect> {
     );
 
     let scale = transform.scale;
-    let top = rect.min.y + Node::HEADER_HEIGHT as f32 * scale;
-    let bottom =
-        rect.max.y - (node.rows() as f32 * Node::PORT_ROW as f32 + Node::FOOTER as f32) * scale;
+    let ports = Node::HEADER_HEIGHT + node.rows() as f64 * Node::PORT_ROW;
+    let top = rect.min.y + ports as f32 * scale;
+    let bottom = rect.max.y - Node::FOOTER as f32 * scale;
 
     (bottom - top > 1.0)
         .then(|| Rect::from_min_max(Pos2::new(rect.min.x, top), Pos2::new(rect.max.x, bottom)))
@@ -140,14 +149,14 @@ fn draw_element(
 ) {
     match element {
         Element::Text { value, size, color } => {
-            let font = *size as f32 * transform.scale;
-
-            if font >= MIN_TEXT_PX && !value.is_empty() {
+            if !value.is_empty()
+                && let Some(pixels) = transform::font_px(*size, transform.scale)
+            {
                 painter.text(
                     rect.left_top(),
                     Align2::LEFT_TOP,
                     value,
-                    FontId::proportional(font),
+                    FontId::proportional(pixels),
                     color.map_or(TEXT, |[r, g, b]| Color32::from_rgb(r, g, b)),
                 );
             }
@@ -171,21 +180,19 @@ fn draw_element(
         Element::Spacer { .. } => {}
         Element::Image { source, width, .. } => {
             draw_image(painter, transform, source, *width, rect, textures)
-        }
-        Element::TextInput { .. } | Element::NumberInput { .. } => {
+        }        Element::TextInput { .. } | Element::NumberInput { .. } | Element::FileInput { .. } => {
             painter.rect_filled(rect, 2.0 * transform.scale, TRACK);
         }
         Element::Row { .. } | Element::Column { .. } => {}
         Element::Unknown { kind } => {
             painter.rect_filled(rect, 2.0 * transform.scale, TRACK);
 
-            let font = 11.0 * transform.scale;
-            if font >= MIN_TEXT_PX {
+            if let Some(pixels) = transform::font_px(11.0, transform.scale) {
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     kind,
-                    FontId::proportional(font),
+                    FontId::proportional(pixels),
                     TEXT_DIM,
                 );
             }
@@ -196,12 +203,17 @@ fn draw_element(
 fn draw_image(
     painter: &Painter,
     transform: &CanvasTransform,
-    source: &str,
+    source: &ImageSource,
     width: Option<f64>,
     rect: Rect,
     textures: &mut Textures,
 ) {
-    let Some((handle, [pixels_x, pixels_y])) = textures.get(painter.ctx(), source) else {
+    let loaded = match source {
+        ImageSource::Path(path) => textures.get(path),
+        ImageSource::Bytes(data) => textures.get_bytes(data),
+    };
+
+    let Some((handle, [pixels_x, pixels_y])) = loaded else {
         placeholder(painter, transform, rect, source);
         return;
     };
@@ -224,16 +236,20 @@ fn draw_image(
     );
 }
 
-fn placeholder(painter: &Painter, transform: &CanvasTransform, rect: Rect, source: &str) {
+fn placeholder(painter: &Painter, transform: &CanvasTransform, rect: Rect, source: &ImageSource) {
     painter.rect_filled(rect, 2.0 * transform.scale, TRACK);
 
-    let font = 10.0 * transform.scale;
-    if font >= MIN_TEXT_PX {
+    if let Some(pixels) = transform::font_px(10.0, transform.scale) {
+        let label = match source {
+            ImageSource::Path(path) if !path.is_empty() => path.as_str(),
+            _ => "no image",
+        };
+
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            if source.is_empty() { "no image" } else { source },
-            FontId::proportional(font),
+            label,
+            FontId::proportional(pixels),
             TEXT_DIM,
         );
     }

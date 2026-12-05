@@ -174,6 +174,13 @@ impl NodeRegistry {
         let inputs: Vec<&str> = kind.inputs.iter().map(String::as_str).collect();
         let outputs: Vec<&str> = kind.outputs.iter().map(String::as_str).collect();
 
-        Some(graph.add_node(id, kind.name.clone(), position, &inputs, &outputs))
+        Some(graph.add_node(
+            id,
+            kind.name.clone(),
+            position,
+            crate::graph::Node::default_size(),
+            &inputs,
+            &outputs,
+        ))
     }
 }

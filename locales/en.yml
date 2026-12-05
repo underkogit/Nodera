@@ -1,0 +1,69 @@
+menu:
+  file: File
+  view: View
+  open: Open…
+  close: Close
+  save: Save
+  save_as: Save As…
+  undo: Undo
+  redo: Redo
+  exit: Exit
+  console: Console
+  snap_position: Snap position
+  snap_size: Snap size
+keys:
+  open: Ctrl+O
+  close: Ctrl+W
+  save: Ctrl+S
+  save_as: Ctrl+Shift+S
+  undo: Ctrl+Z
+  redo: Ctrl+Y
+transport:
+  play: Play
+  stop: Stop
+  running: "running %{done}/%{total}"
+  idle: idle
+  elapsed: " · %{ms} ms"
+console:
+  title: Console
+  clear: Clear
+  lines: "lines: %{count}"
+  empty: Empty. print(...) from nodes and engine messages appear here.
+canvas:
+  add_node: Add node
+  node_button: + node
+  graph_nodes: "Graph nodes (%{count})"
+  more: "+%{count} more"
+  open_source: Open source "%{title}"
+  delete: Delete "%{title}"
+  choose_file: Choose file
+  choose_target: Choose target
+palette:
+  filter: Filter
+  hint: node name
+  no_matches: no matches
+readout: "X: %{x}  Y: %{y}%{snapped}   nodes: %{nodes}  links: %{links}  scripts: %{scripts}   zoom %{zoom}"
+dialog:
+  project_filter: Nodera project
+  open_project: Open project
+  save_project: Save project
+  source_filter: All files
+error:
+  path_empty: empty path
+  file_not_found: "file not found: %{path}"
+  not_project: "%{at}: not a Nodera project file"
+  unexpected_line: "%{at}: unexpected line: %{line}"
+  bad_number: "%{at}: invalid number in field %{field}: %{value}"
+  type_pipe: "node type name cannot contain '|': %{name}"
+  file_too_big: "%{path}: file is larger than 8 MB"
+  field: "field %{key}: %{error}"
+message:
+  project_saved: "project saved: %{path}"
+  project_opened: project opened
+  project_closed: project closed, memory cleared
+  project_loaded: "project: %{count} node(s) loaded"
+  missing_types: "missing types: %{list}"
+  undone: undo
+  redone: redo
+  history_empty: nothing to undo
+  history_full: nothing to redo

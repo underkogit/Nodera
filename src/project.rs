@@ -1,18 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+use rust_i18n::t;
 
 use crate::graph::{Graph, NodeId};
 use crate::nodes::NodeRegistry;
 
 pub const EXTENSION: &str = "nodera";
-const HEADER: &str = "nodera|1";
+pub const HEADER: &str = "nodera|1";
+
+pub type Fields = HashMap<NodeId, BTreeMap<String, String>>;
 
 #[derive(Debug)]
 pub struct SavedNode {
     pub id: NodeId,
     pub kind: String,
     pub position: (f64, f64),
+    pub size: (f64, f64),
 }
 
 #[derive(Debug)]
@@ -24,12 +29,31 @@ pub struct SavedLink {
 }
 
 #[derive(Debug)]
+pub struct SavedField {
+    pub node: NodeId,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug)]
 pub struct Project {
     pub nodes: Vec<SavedNode>,
     pub links: Vec<SavedLink>,
+    pub fields: Vec<SavedField>,
 }
 
-pub fn save(graph: &Graph, registry: &NodeRegistry, path: &Path) -> Result<(), String> {
+pub fn save(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    fields: &Fields,
+    path: &Path,
+) -> Result<(), String> {
+    let text = to_string(graph, registry, fields)?;
+    create_parent(path)?;
+    fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn to_string(graph: &Graph, registry: &NodeRegistry, fields: &Fields) -> Result<String, String> {
     let mut known: HashSet<NodeId> = HashSet::new();
     let mut out = String::from(HEADER);
     out.push('\n');
@@ -40,14 +64,27 @@ pub fn save(graph: &Graph, registry: &NodeRegistry, path: &Path) -> Result<(), S
         };
 
         if kind.name.contains('|') {
-            return Err(format!("название типа не может содержать '|': {}", kind.name));
+            return Err(t!("error.type_pipe", name = kind.name.as_str()).to_string());
         }
 
         known.insert(node.id);
         out.push_str(&format!(
-            "node|{}|{}|{}|{}\n",
-            node.id.0, kind.name, node.position.0, node.position.1
+            "node|{}|{}|{}|{}|{}|{}\n",
+            node.id.0, kind.name, node.position.0, node.position.1, node.size.0, node.size.1
         ));
+
+        let Some(values) = fields.get(&node.id) else {
+            continue;
+        };
+
+        for (key, value) in values {
+            out.push_str(&format!(
+                "field|{}|{}|{}\n",
+                node.id.0,
+                escape(key),
+                escape(value)
+            ));
+        }
     }
 
     for link in &graph.links {
@@ -61,16 +98,19 @@ pub fn save(graph: &Graph, registry: &NodeRegistry, path: &Path) -> Result<(), S
         ));
     }
 
-    create_parent(path)?;
-    fs::write(path, out).map_err(|error| format!("{}: {error}", path.display()))
+    Ok(out)
 }
 
 pub fn load(path: &Path) -> Result<Project, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let label = path.display().to_string();
+    parse(&text, &path.display().to_string())
+}
+
+pub fn parse(text: &str, label: &str) -> Result<Project, String> {
     let mut project = Project {
         nodes: Vec::new(),
         links: Vec::new(),
+        fields: Vec::new(),
     };
     let mut header = false;
 
@@ -84,7 +124,7 @@ pub fn load(path: &Path) -> Result<Project, String> {
 
         if !header {
             if line != HEADER {
-                return Err(format!("{at}: это не файл проекта Nodera"));
+                return Err(t!("error.not_project", at = at.as_str()).to_string());
             }
             header = true;
             continue;
@@ -94,30 +134,92 @@ pub fn load(path: &Path) -> Result<Project, String> {
 
         match parts.as_slice() {
             ["node", id, kind, x, y] => project.nodes.push(SavedNode {
-                id: NodeId(parse(id, &at, "id")?),
+                id: NodeId(parse_number(id, &at, "id")?),
                 kind: (*kind).to_owned(),
-                position: (parse(x, &at, "x")?, parse(y, &at, "y")?),
+                position: (parse_number(x, &at, "x")?, parse_number(y, &at, "y")?),
+                size: crate::graph::Node::default_size(),
+            }),
+            ["node", id, kind, x, y, width, height] => project.nodes.push(SavedNode {
+                id: NodeId(parse_number(id, &at, "id")?),
+                kind: (*kind).to_owned(),
+                position: (parse_number(x, &at, "x")?, parse_number(y, &at, "y")?),
+                size: (
+                    parse_number(width, &at, "width")?,
+                    parse_number(height, &at, "height")?,
+                ),
             }),
             ["link", from, index, to, to_index] => project.links.push(SavedLink {
-                from: NodeId(parse(from, &at, "from")?),
-                from_index: parse::<u64>(index, &at, "index")? as usize,
-                to: NodeId(parse(to, &at, "to")?),
-                to_index: parse::<u64>(to_index, &at, "index")? as usize,
+                from: NodeId(parse_number(from, &at, "from")?),
+                from_index: parse_number::<u64>(index, &at, "index")? as usize,
+                to: NodeId(parse_number(to, &at, "to")?),
+                to_index: parse_number::<u64>(to_index, &at, "index")? as usize,
             }),
-            _ => return Err(format!("{at}: неожиданная строка: {line}")),
+            ["field", id, key, value] => project.fields.push(SavedField {
+                node: NodeId(parse_number(id, &at, "id")?),
+                key: unescape(key),
+                value: unescape(value),
+            }),
+            _ => {
+                return Err(t!("error.unexpected_line", at = at.as_str(), line = line).to_string());
+            }
         }
     }
 
     if !header {
-        return Err(format!("{label}: это не файл проекта Nodera"));
+        return Err(t!("error.not_project", at = label).to_string());
     }
 
     Ok(project)
 }
 
-fn parse<T: std::str::FromStr>(text: &str, at: &str, what: &str) -> Result<T, String> {
-    text.parse::<T>()
-        .map_err(|_| format!("{at}: неверное число в поле {what}: {text}"))
+fn parse_number<T: std::str::FromStr>(text: &str, at: &str, what: &str) -> Result<T, String> {
+    text.parse::<T>().map_err(|_| {
+        t!(
+            "error.bad_number",
+            at = at,
+            field = what,
+            value = text
+        )
+        .to_string()
+    })
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\p"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+
+    out
+}
+
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.next() {
+            Some('p') => out.push('|'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+
+    out
 }
 
 fn create_parent(path: &Path) -> Result<(), String> {
@@ -151,7 +253,9 @@ mod tests {
         let source = registry.id_of("Source").unwrap();
         let add = registry.id_of("Add").unwrap();
 
-        let source = registry.instantiate(&mut graph, source, (-260.0, 40.0)).unwrap();
+        let source = registry
+            .instantiate(&mut graph, source, (-260.0, 40.0))
+            .unwrap();
         let add = registry.instantiate(&mut graph, add, (-30.0, 0.0)).unwrap();
         graph.link(source, 0, add, 0);
 
@@ -163,7 +267,7 @@ mod tests {
         let (graph, registry) = demo();
         let path = scratch("roundtrip.nodera");
 
-        save(&graph, &registry, &path).expect("save");
+        save(&graph, &registry, &Fields::new(), &path).expect("save");
         let project = load(&path).expect("load");
 
         assert_eq!(project.nodes.len(), 2);
@@ -178,6 +282,17 @@ mod tests {
     }
 
     #[test]
+    fn text_round_trips_without_a_file() {
+        let (graph, registry) = demo();
+        let text = to_string(&graph, &registry, &Fields::new()).expect("text");
+        let project = parse(&text, "memory").expect("parse");
+
+        assert_eq!(project.nodes.len(), 2);
+        assert_eq!(project.links.len(), 1);
+        assert_eq!(text, to_string(&graph, &registry, &Fields::new()).expect("text again"));
+    }
+
+    #[test]
     fn a_link_to_an_unknown_type_is_dropped_on_save() {
         let registry = NodeRegistry::with_builtins();
         let mut graph = Graph::new();
@@ -188,10 +303,13 @@ mod tests {
             crate::nodes::KindId(999),
             "Ghost",
             (0.0, 0.0),
+            crate::graph::Node::default_size(),
             &[],
             &[],
         );
-        let source = registry.instantiate(&mut graph, known, (100.0, 0.0)).unwrap();
+        let source = registry
+            .instantiate(&mut graph, known, (100.0, 0.0))
+            .unwrap();
         graph.connect(
             crate::graph::PortRef {
                 node: source,
@@ -206,7 +324,7 @@ mod tests {
         );
 
         let path = scratch("ghost.nodera");
-        save(&graph, &registry, &path).expect("save");
+        save(&graph, &registry, &Fields::new(), &path).expect("save");
         let project = load(&path).expect("load");
 
         assert_eq!(project.nodes.len(), 1);
@@ -217,6 +335,56 @@ mod tests {
     }
 
     #[test]
+    fn a_resized_node_round_trips_and_a_legacy_line_still_loads() {
+        let (mut graph, registry) = demo();
+        let id = graph.nodes[0].id;
+        graph.node_mut(id).unwrap().resize((260.0, 200.0));
+
+        let text = to_string(&graph, &registry, &Fields::new()).expect("text");
+        let project = parse(&text, "memory").expect("parse");
+
+        assert_eq!(project.nodes[0].size, (260.0, 200.0));
+
+        let legacy = parse("nodera|1\nnode|3|Source|10|20\n", "legacy").expect("legacy");
+
+        assert_eq!(legacy.nodes[0].position, (10.0, 20.0));
+        assert_eq!(legacy.nodes[0].size, crate::graph::Node::default_size());
+    }
+
+    #[test]
+    fn field_values_round_trip_with_pipes_and_backslashes() {
+        let (graph, registry) = demo();
+        let mut fields = Fields::new();
+        let id = graph.nodes[0].id;
+        fields
+            .entry(id)
+            .or_default()
+            .insert("a|b".to_owned(), "one|two\\three".to_owned());
+        fields
+            .entry(id)
+            .or_default()
+            .insert("text".to_owned(), "line\nbreak".to_owned());
+
+        let text = to_string(&graph, &registry, &fields).expect("text");
+        let project = parse(&text, "memory").expect("parse");
+
+        assert_eq!(project.fields.len(), 2);
+        let restored: Fields = project
+            .fields
+            .iter()
+            .fold(Fields::new(), |mut map, field| {
+                map.entry(field.node)
+                    .or_default()
+                    .insert(field.key.clone(), field.value.clone());
+                map
+            });
+
+        assert_eq!(restored[&id]["a|b"], "one|two\\three");
+        assert_eq!(restored[&id]["text"], "line\nbreak");
+        assert_eq!(text, to_string(&graph, &registry, &fields).expect("again"));
+    }
+
+    #[test]
     fn a_foreign_or_broken_file_is_rejected() {
         let path = scratch("broken.nodera");
         fs::write(&path, "node|1|Source|0|0\n").unwrap();
@@ -224,11 +392,11 @@ mod tests {
 
         fs::write(&path, "nodera|1\nnode|1|Source|abc|0\n").unwrap();
         let error = load(&path).unwrap_err();
-        assert!(error.contains("x"), "{error}");
+        assert!(error.contains('x'), "{error}");
 
         fs::write(&path, "nodera|1\nwhatever|1|2\n").unwrap();
         let error = load(&path).unwrap_err();
-        assert!(error.contains("неожиданная"), "{error}");
+        assert!(error.contains("unexpected"), "{error}");
 
         let _ = fs::remove_file(&path);
     }

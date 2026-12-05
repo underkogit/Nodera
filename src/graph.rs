@@ -16,10 +16,51 @@ pub struct PortRef {
     pub index: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Link {
     pub from: PortRef,
     pub to: PortRef,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl Handle {
+    pub const ALL: [Handle; 8] = [
+        Handle::TopLeft,
+        Handle::TopRight,
+        Handle::BottomRight,
+        Handle::BottomLeft,
+        Handle::Top,
+        Handle::Right,
+        Handle::Bottom,
+        Handle::Left,
+    ];
+
+    pub fn west(self) -> bool {
+        matches!(self, Self::TopLeft | Self::Left | Self::BottomLeft)
+    }
+
+    pub fn east(self) -> bool {
+        matches!(self, Self::TopRight | Self::Right | Self::BottomRight)
+    }
+
+    pub fn north(self) -> bool {
+        matches!(self, Self::TopLeft | Self::Top | Self::TopRight)
+    }
+
+    pub fn south(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::Bottom | Self::BottomRight)
+    }
 }
 
 pub struct Node {
@@ -27,28 +68,50 @@ pub struct Node {
     pub kind: KindId,
     pub title: String,
     pub position: (f64, f64),
+    pub size: (f64, f64),
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub body: f64,
 }
 
 impl Node {
-    pub const WIDTH: f64 = 170.0;
+    pub const DEFAULT_WIDTH: f64 = 170.0;
+    pub const MIN_WIDTH: f64 = 120.0;
     pub const HEADER_HEIGHT: f64 = 30.0;
     pub const PORT_ROW: f64 = 22.0;
     pub const FOOTER: f64 = 10.0;
+    pub const GRID_STEP: f64 = 10.0;
+
+    pub fn default_size() -> (f64, f64) {
+        (Self::DEFAULT_WIDTH, 0.0)
+    }
 
     pub fn rows(&self) -> usize {
         self.inputs.len().max(self.outputs.len())
     }
 
-    pub fn height(&self) -> f64 {
+    pub fn content_height(&self) -> f64 {
         Self::HEADER_HEIGHT + self.body + self.rows() as f64 * Self::PORT_ROW + Self::FOOTER
+    }
+
+    pub fn width(&self) -> f64 {
+        self.size.0.max(Self::MIN_WIDTH)
+    }
+
+    pub fn height(&self) -> f64 {
+        self.content_height().max(self.size.1)
+    }
+
+    pub fn resize(&mut self, size: (f64, f64)) {
+        self.size = (
+            size.0.max(Self::MIN_WIDTH),
+            size.1.max(self.content_height()),
+        );
     }
 
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
         let (x, y) = self.position;
-        (x, y, x + Self::WIDTH, y + self.height())
+        (x, y, x + self.width(), y + self.height())
     }
 
     pub fn port_count(&self, kind: PortKind) -> usize {
@@ -67,18 +130,79 @@ impl Node {
     }
 
     pub fn port_position(&self, kind: PortKind, index: usize) -> (f64, f64) {
-        let (min_x, min_y, max_x, _) = self.bounds();
+        let (min_x, _, max_x, max_y) = self.bounds();
         let x = match kind {
-            PortKind::Input => min_x,
-            PortKind::Output => max_x,
+            PortKind::Input => min_x + PORT_RADIUS,
+            PortKind::Output => max_x - PORT_RADIUS,
         };
-        let slot = self.rows().saturating_sub(index + 1) as f64;
-        let y = min_y + Self::FOOTER + slot * Self::PORT_ROW + Self::PORT_ROW / 2.0;
+        let header_low = max_y - Self::HEADER_HEIGHT;
+        let y = header_low - (index as f64 + 0.5) * Self::PORT_ROW;
         (x, y)
+    }
+
+    pub fn handle_box(&self, handle: Handle, reach: f64) -> (f64, f64, f64, f64) {
+        let (min_x, min_y, max_x, max_y) = self.bounds();
+        let left = (min_x + reach).min(max_x);
+        let right = (max_x - reach).max(min_x);
+        let bottom = (min_y + reach).min(max_y);
+        let top = (max_y - reach).max(min_y);
+
+        match handle {
+            Handle::TopLeft => (min_x, top, left, max_y),
+            Handle::Top => (left, top, right, max_y),
+            Handle::TopRight => (right, top, max_x, max_y),
+            Handle::Right => (right, min_y, max_x, top),
+            Handle::BottomRight => (right, min_y, max_x, bottom),
+            Handle::Bottom => (left, min_y, right, bottom),
+            Handle::BottomLeft => (min_x, min_y, left, bottom),
+            Handle::Left => (min_x, bottom, left, top),
+        }
+    }
+
+    pub fn resize_from(
+        &mut self,
+        handle: Handle,
+        start: (f64, f64, f64, f64),
+        delta: (f64, f64),
+        snap: bool,
+    ) {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = start;
+        let min_height = self.content_height();
+        let grid = |value: f64| {
+            if snap {
+                (value / Self::GRID_STEP).round() * Self::GRID_STEP
+            } else {
+                value
+            }
+        };
+
+        if handle.west() {
+            let width = grid(start.2 - start.0 - delta.0).max(Self::MIN_WIDTH);
+            min_x = start.2 - width;
+        }
+
+        if handle.east() {
+            let width = grid(start.2 - start.0 + delta.0).max(Self::MIN_WIDTH);
+            max_x = start.0 + width;
+        }
+
+        if handle.south() {
+            let height = grid(start.3 - start.1 - delta.1).max(min_height);
+            min_y = start.3 - height;
+        }
+
+        if handle.north() {
+            let height = grid(start.3 - start.1 + delta.1).max(min_height);
+            max_y = start.1 + height;
+        }
+
+        self.position = (min_x, min_y);
+        self.size = (max_x - min_x, max_y - min_y);
     }
 }
 
 pub const PORT_RADIUS: f64 = 4.5;
+pub const HANDLE_REACH: f64 = 12.0;
 
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -106,23 +230,23 @@ impl Graph {
         kind: KindId,
         title: impl Into<String>,
         position: (f64, f64),
+        size: (f64, f64),
         inputs: &[&str],
         outputs: &[&str],
     ) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id += 1;
 
-        self.nodes.push(Node {
+        self.push_node(Node {
             id,
             kind,
             title: title.into(),
             position,
+            size,
             inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
             outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
             body: 0.0,
-        });
-
-        id
+        })
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
@@ -139,19 +263,29 @@ impl Graph {
         kind: KindId,
         title: impl Into<String>,
         position: (f64, f64),
+        size: (f64, f64),
         inputs: &[&str],
         outputs: &[&str],
     ) -> NodeId {
         self.next_id = self.next_id.max(id.0 + 1);
-        self.nodes.push(Node {
+
+        self.push_node(Node {
             id,
             kind,
             title: title.into(),
             position,
+            size,
             inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
             outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
             body: 0.0,
-        });
+        })
+    }
+
+    fn push_node(&mut self, mut node: Node) -> NodeId {
+        let id = node.id;
+        let size = node.size;
+        node.resize(size);
+        self.nodes.push(node);
 
         id
     }
@@ -213,6 +347,15 @@ impl Graph {
             .rev()
             .find(|node| contains(node.bounds(), world))
             .map(|node| node.id)
+    }
+
+    pub fn handle_at(&self, world: (f64, f64), reach: f64) -> Option<(NodeId, Handle)> {
+        self.nodes.iter().rev().find_map(|node| {
+            Handle::ALL
+                .into_iter()
+                .find(|handle| contains(node.handle_box(*handle, reach), world))
+                .map(|handle| (node.id, handle))
+        })
     }
 
     pub fn port_at(&self, world: (f64, f64), tolerance: f64) -> Option<PortRef> {
@@ -307,7 +450,14 @@ mod tests {
         inputs: &[&str],
         outputs: &[&str],
     ) -> NodeId {
-        graph.add_node(KindId::default(), title, position, inputs, outputs)
+        graph.add_node(
+            KindId::default(),
+            title,
+            position,
+            Node::default_size(),
+            inputs,
+            outputs,
+        )
     }
 
     fn output(node: NodeId, index: usize) -> PortRef {
@@ -341,6 +491,7 @@ mod tests {
             KindId::default(),
             "Saved",
             (10.0, 20.0),
+            Node::default_size(),
             &["a"],
             &["b"],
         );
@@ -467,14 +618,14 @@ mod tests {
     }
 
     #[test]
-    fn a_port_sits_in_the_port_band_under_the_body() {
+    fn a_port_sits_in_the_port_band_under_the_header() {
         let mut graph = Graph::new();
         let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
         let node = graph.node(node).unwrap();
 
-        let band_low = node.bounds().1 + Node::FOOTER;
-        let band_high = band_low + node.rows() as f64 * Node::PORT_ROW;
         let header_low = node.bounds().3 - Node::HEADER_HEIGHT;
+        let band_high = header_low;
+        let band_low = band_high - node.rows() as f64 * Node::PORT_ROW;
 
         for kind in [PortKind::Input, PortKind::Output] {
             for index in 0..node.port_count(kind) {
@@ -499,23 +650,171 @@ mod tests {
     }
 
     #[test]
-    fn the_body_of_a_node_starts_where_the_ports_end() {
+    fn the_body_of_a_node_sits_under_the_port_band() {
         let mut graph = Graph::new();
         let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
         let node = graph.node_mut(node).unwrap();
         node.body = 40.0;
 
-        let band_low = node.bounds().1 + Node::FOOTER;
-        let band_high = band_low + node.rows() as f64 * Node::PORT_ROW;
         let header_low = node.bounds().3 - Node::HEADER_HEIGHT;
+        let band_low = header_low - node.rows() as f64 * Node::PORT_ROW;
+        let body_low = node.bounds().1 + Node::FOOTER;
 
-        assert_eq!(header_low - band_high, 40.0);
+        assert_eq!(band_low - body_low, 40.0);
 
         for kind in [PortKind::Input, PortKind::Output] {
             for index in 0..node.port_count(kind) {
                 let y = node.port_position(kind, index).1;
-                assert!(y > band_low && y < band_high && y < header_low);
+                assert!(y > band_low && y < header_low);
             }
         }
+    }
+
+    #[test]
+    fn a_resized_node_keeps_the_size_it_was_given() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let node = graph.node_mut(node).unwrap();
+
+        node.resize((240.0, 180.0));
+
+        assert_eq!(node.width(), 240.0);
+        assert_eq!(node.height(), 180.0);
+        assert_eq!(node.bounds(), (0.0, 0.0, 240.0, 180.0));
+    }
+
+    #[test]
+    fn a_resized_node_never_shrinks_below_its_content() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
+        let node = graph.node_mut(node).unwrap();
+        let content = node.content_height();
+
+        node.resize((10.0, 10.0));
+
+        assert_eq!(node.width(), Node::MIN_WIDTH);
+        assert_eq!(node.height(), content);
+    }
+
+    #[test]
+    fn a_port_center_stays_inside_the_node() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let node = graph.node(node).unwrap();
+        let (min_x, min_y, max_x, max_y) = node.bounds();
+
+        for kind in [PortKind::Input, PortKind::Output] {
+            let (x, y) = node.port_position(kind, 0);
+
+            assert!(x - PORT_RADIUS >= min_x && x + PORT_RADIUS <= max_x, "{kind:?} {x}");
+            assert!(y - PORT_RADIUS >= min_y && y + PORT_RADIUS <= max_y, "{kind:?} {y}");
+        }
+    }
+
+    #[test]
+    fn a_resize_handle_sits_in_the_bottom_right_corner() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let (_, min_y, max_x, _) = graph.node(node).unwrap().bounds();
+
+        assert_eq!(
+            graph.handle_at((max_x - 2.0, min_y + 2.0), HANDLE_REACH),
+            Some((node, Handle::BottomRight))
+        );
+        assert_eq!(graph.handle_at((max_x - 60.0, min_y + 30.0), HANDLE_REACH), None);
+    }
+
+    #[test]
+    fn every_edge_and_corner_offers_a_handle() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let (min_x, min_y, max_x, max_y) = graph.node(node).unwrap().bounds();
+        let middle_x = (min_x + max_x) / 2.0;
+        let middle_y = (min_y + max_y) / 2.0;
+        let probe = |point| graph.handle_at(point, HANDLE_REACH).map(|(_, handle)| handle);
+
+        assert_eq!(probe((min_x + 2.0, max_y - 2.0)), Some(Handle::TopLeft));
+        assert_eq!(probe((middle_x, max_y - 2.0)), Some(Handle::Top));
+        assert_eq!(probe((max_x - 2.0, max_y - 2.0)), Some(Handle::TopRight));
+        assert_eq!(probe((max_x - 2.0, middle_y)), Some(Handle::Right));
+        assert_eq!(probe((max_x - 2.0, min_y + 2.0)), Some(Handle::BottomRight));
+        assert_eq!(probe((middle_x, min_y + 2.0)), Some(Handle::Bottom));
+        assert_eq!(probe((min_x + 2.0, min_y + 2.0)), Some(Handle::BottomLeft));
+        assert_eq!(probe((min_x + 2.0, middle_y)), Some(Handle::Left));
+    }
+
+    #[test]
+    fn dragging_the_bottom_edge_down_grows_the_node() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let start = graph.node(node).unwrap().bounds();
+        let height = graph.node(node).unwrap().height();
+
+        graph
+            .node_mut(node)
+            .unwrap()
+            .resize_from(Handle::Bottom, start, (0.0, -50.0), false);
+
+        let node = graph.node(node).unwrap();
+        assert_eq!(node.height(), height + 50.0);
+        assert_eq!(node.position, (0.0, -50.0));
+    }
+
+    #[test]
+    fn dragging_the_top_edge_up_grows_the_node() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let start = graph.node(node).unwrap().bounds();
+        let height = graph.node(node).unwrap().height();
+
+        graph
+            .node_mut(node)
+            .unwrap()
+            .resize_from(Handle::Top, start, (0.0, 50.0), false);
+
+        let node = graph.node(node).unwrap();
+        assert_eq!(node.height(), height + 50.0);
+        assert_eq!(node.position, (0.0, 0.0));
+    }
+
+    #[test]
+    fn dragging_the_left_edge_moves_the_position() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a"], &["b"]);
+        let start = graph.node(node).unwrap().bounds();
+        let width = graph.node(node).unwrap().width();
+
+        graph
+            .node_mut(node)
+            .unwrap()
+            .resize_from(Handle::Left, start, (-40.0, 0.0), false);
+
+        let node = graph.node(node).unwrap();
+        assert_eq!(node.width(), width + 40.0);
+        assert_eq!(node.position, (-40.0, 0.0));
+    }
+
+    #[test]
+    fn a_dragged_edge_stops_at_the_minimum_size() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
+        let start = graph.node(node).unwrap().bounds();
+        let content = graph.node(node).unwrap().content_height();
+
+        graph
+            .node_mut(node)
+            .unwrap()
+            .resize_from(Handle::Bottom, start, (0.0, 500.0), false);
+
+        let first = graph.node(node).unwrap();
+        assert_eq!(first.height(), content);
+        assert_eq!(first.position, (0.0, 0.0));
+
+        graph
+            .node_mut(node)
+            .unwrap()
+            .resize_from(Handle::Right, start, (-500.0, 0.0), false);
+
+        assert_eq!(graph.node(node).unwrap().width(), Node::MIN_WIDTH);
     }
 }

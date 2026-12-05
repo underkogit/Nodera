@@ -1,0 +1,148 @@
+use std::collections::{HashMap, HashSet};
+
+use mlua::{MultiValue, Table, Value as LuaValue};
+
+use super::value::Value;
+use crate::graph::{Graph, NodeId};
+
+pub(super) fn outputs_from(result: MultiValue, names: &[String]) -> Vec<Value> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+
+    if let Some(LuaValue::Table(table)) = result.front()
+        && result.len() == 1
+    {
+        return outputs_from_table(table, names);
+    }
+
+    result.iter().take(names.len()).map(Value::from_lua).collect()
+}
+
+fn outputs_from_table(table: &Table, names: &[String]) -> Vec<Value> {
+    let mut values = vec![Value::Nil; names.len()];
+    let mut named = false;
+
+    for (index, name) in names.iter().enumerate() {
+        match table.get::<LuaValue>(name.as_str()) {
+            Ok(LuaValue::Nil) => {}
+            Ok(value) => {
+                values[index] = Value::from_lua(&value);
+                named = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if named {
+        return values;
+    }
+
+    for (index, value) in table
+        .clone()
+        .sequence_values::<LuaValue>()
+        .filter_map(Result::ok)
+        .enumerate()
+    {
+        if index >= values.len() {
+            break;
+        }
+        values[index] = Value::from_lua(&value);
+    }
+
+    values
+}
+
+pub(super) fn evaluation_order(graph: &Graph) -> Vec<NodeId> {
+    let mut pending: HashMap<NodeId, usize> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id, 0usize))
+        .collect();
+
+    for link in &graph.links {
+        if link.from.node != link.to.node
+            && let Some(count) = pending.get_mut(&link.to.node)
+        {
+            *count += 1;
+        }
+    }
+
+    let mut queue: Vec<NodeId> = graph
+        .nodes
+        .iter()
+        .filter(|node| pending[&node.id] == 0)
+        .map(|node| node.id)
+        .collect();
+
+    let mut order = Vec::with_capacity(graph.nodes.len());
+    let mut seen = HashSet::new();
+
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        order.push(id);
+
+        for link in graph.links.iter().filter(|link| link.from.node == id) {
+            if let Some(count) = pending.get_mut(&link.to.node) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    queue.push(link.to.node);
+                }
+            }
+        }
+    }
+
+    for node in &graph.nodes {
+        if seen.insert(node.id) {
+            order.push(node.id);
+        }
+    }
+
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlua::Lua;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn multi(lua: &Lua, source: &str) -> MultiValue {
+        let value: LuaValue = lua.load(source).eval().expect("lua value");
+        MultiValue::from_vec(vec![value])
+    }
+
+    #[test]
+    fn a_named_table_fills_the_outputs_in_order() {
+        let lua = Lua::new();
+        let result = multi(&lua, r#"{ text = "hi", ok = true }"#);
+        let values = outputs_from(result, &names(&["text", "ok"]));
+
+        assert_eq!(values[0], Value::Text("hi".to_owned()));
+        assert_eq!(values[1], Value::Bool(true));
+    }
+
+    #[test]
+    fn a_positional_table_falls_back_to_the_sequence() {
+        let lua = Lua::new();
+        let result = multi(&lua, r#"{ 1, "two" }"#);
+        let values = outputs_from(result, &names(&["a", "b"]));
+
+        assert_eq!(values[0], Value::Number(1.0));
+        assert_eq!(values[1], Value::Text("two".to_owned()));
+    }
+
+    #[test]
+    fn a_missing_output_stays_nil() {
+        let lua = Lua::new();
+        let result = multi(&lua, r#"{ text = "hi" }"#);
+        let values = outputs_from(result, &names(&["text", "ok"]));
+
+        assert_eq!(values[1], Value::Nil);
+    }
+}

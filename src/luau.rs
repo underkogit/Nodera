@@ -1,17 +1,29 @@
+mod api;
+pub mod bytes;
+mod graph;
+mod io;
+mod script;
+mod value;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState, Variadic};
+use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState};
 
 use crate::elements::{self, Element};
 use crate::graph::{Graph, NodeId};
-use crate::nodes::{KindSpec, NodeRegistry};
+use crate::nodes::NodeRegistry;
+
+use graph::{evaluation_order, outputs_from};
+use script::{Stamp, Script, file_stem, script_files};
+
+pub use bytes::Bytes;
+pub use value::Value;
 
 pub const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 pub const EVAL_INTERVAL: Duration = Duration::from_millis(100);
@@ -20,58 +32,6 @@ const SCRIPT_BUDGET_MS: u64 = 50;
 const MAX_MESSAGES: usize = 4;
 const MAX_LOGS: usize = 500;
 const MAX_READ: u64 = 8 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Nil,
-    Bool(bool),
-    Number(f64),
-    Text(String),
-}
-
-impl Value {
-    fn from_lua(value: &LuaValue) -> Self {
-        match value {
-            LuaValue::Nil => Value::Nil,
-            LuaValue::Boolean(value) => Value::Bool(*value),
-            LuaValue::Integer(value) => Value::Number(*value as f64),
-            LuaValue::Number(value) => Value::Number(*value),
-            LuaValue::String(value) => Value::Text(value.to_string_lossy()),
-            other => Value::Text(format!("<{}>", other.type_name())),
-        }
-    }
-
-    fn to_lua(&self, lua: &Lua) -> mlua::Result<LuaValue> {
-        Ok(match self {
-            Value::Nil => LuaValue::Nil,
-            Value::Bool(value) => LuaValue::Boolean(*value),
-            Value::Number(value) => LuaValue::Number(*value),
-            Value::Text(value) => LuaValue::String(lua.create_string(value)?),
-        })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-impl Stamp {
-    fn read(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        Some(Self {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        })
-    }
-}
-
-struct Script {
-    init: Option<Function>,
-    evaluate: Option<Function>,
-    ui: Option<Function>,
-}
 
 struct Message {
     text: String,
@@ -94,11 +54,13 @@ pub struct LuauEngine {
     lines: HashMap<NodeId, Vec<(String, Value)>>,
     elements: HashMap<NodeId, Vec<Element>>,
     fields: HashMap<NodeId, BTreeMap<String, String>>,
+    durations: HashMap<NodeId, f64>,
     messages: Vec<Message>,
     logs: Rc<RefCell<Vec<Log>>>,
     clock: Arc<AtomicU64>,
     last_scan: Option<Instant>,
     last_eval: Option<Instant>,
+    last_ui: Option<Instant>,
 }
 
 impl LuauEngine {
@@ -129,14 +91,16 @@ impl LuauEngine {
             lines: HashMap::new(),
             elements: HashMap::new(),
             fields: HashMap::new(),
+            durations: HashMap::new(),
             messages: Vec::new(),
             logs: Rc::clone(&logs),
             clock,
             last_scan: None,
             last_eval: None,
+            last_ui: None,
         };
 
-        if let Err(error) = install(&engine.lua, &logs) {
+        if let Err(error) = api::install(&engine.lua, &logs) {
             engine.fail(format!("api: {error}"));
         }
 
@@ -188,6 +152,14 @@ impl LuauEngine {
             .insert(key.to_owned(), value.into());
     }
 
+    pub fn fields(&self) -> &HashMap<NodeId, BTreeMap<String, String>> {
+        &self.fields
+    }
+
+    pub fn restore_fields(&mut self, values: HashMap<NodeId, BTreeMap<String, String>>) {
+        self.fields = values;
+    }
+
     #[allow(dead_code)]
     pub fn lines(&self, id: NodeId) -> &[(String, Value)] {
         self.lines.get(&id).map(Vec::as_slice).unwrap_or(&[])
@@ -197,13 +169,27 @@ impl LuauEngine {
         self.elements.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    pub fn duration(&self, id: NodeId) -> Option<f64> {
+        self.durations.get(&id).copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.reset();
+        self.fields.clear();
+        self.durations.clear();
+        self.clear_logs();
+        self.last_scan = None;
+    }
+
     pub fn reset(&mut self) {
         self.outputs.clear();
         self.lines.clear();
         self.elements.clear();
         self.node_state.clear();
+        self.durations.clear();
         self.messages.clear();
         self.last_eval = None;
+        self.last_ui = None;
     }
 
     pub fn scan(&mut self, registry: &mut NodeRegistry, graph: &mut Graph, force: bool) -> bool {
@@ -265,14 +251,53 @@ impl LuauEngine {
         changed
     }
 
+    pub fn begin_run(&mut self, graph: &Graph) -> Vec<NodeId> {
+        self.forget_missing(graph);
+        self.lines.clear();
+        self.elements.clear();
+        self.last_eval = Some(Instant::now());
+
+        evaluation_order(graph)
+    }
+
+    pub fn evaluate_node(&mut self, graph: &Graph, registry: &NodeRegistry, id: NodeId) {
+        let Some(node) = graph.node(id) else {
+            return;
+        };
+
+        let started = Instant::now();
+        let inputs = self.gather_inputs(graph, node);
+        let (init, evaluate, ui) = self.callbacks(registry, node);
+
+        let outputs = match evaluate {
+            Some(function) => self.call_node(id, function, init, node, &inputs),
+            None => inputs.clone(),
+        };
+
+        self.call_ui(id, ui, node, &inputs);
+        self.store(id, node, inputs, outputs);
+        self.durations
+            .insert(id, started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[cfg(test)]
     pub fn evaluate(&mut self, graph: &Graph, registry: &NodeRegistry, force: bool) {
         if !force && self.last_eval.is_some_and(|at| at.elapsed() < EVAL_INTERVAL) {
             return;
         }
-        self.last_eval = Some(Instant::now());
+
+        for id in self.begin_run(graph) {
+            self.evaluate_node(graph, registry, id);
+        }
+    }
+
+    pub fn refresh_ui(&mut self, graph: &Graph, registry: &NodeRegistry, force: bool) {
+        if !force && self.last_ui.is_some_and(|at| at.elapsed() < EVAL_INTERVAL) {
+            return;
+        }
+        self.last_ui = Some(Instant::now());
 
         self.forget_missing(graph);
-        self.lines.clear();
         self.elements.clear();
 
         for id in evaluation_order(graph) {
@@ -281,25 +306,26 @@ impl LuauEngine {
             };
 
             let inputs = self.gather_inputs(graph, node);
-            let (init, evaluate, ui) = match registry
-                .kind(node.kind)
-                .and_then(|kind| self.scripts.get(&kind.name))
-            {
-                Some(script) => (
-                    script.init.clone(),
-                    script.evaluate.clone(),
-                    script.ui.clone(),
-                ),
-                None => (None, None, None),
-            };
-
-            let outputs = match evaluate {
-                Some(function) => self.call_node(id, function, init, node, &inputs),
-                None => inputs.clone(),
-            };
-
+            let (_, _, ui) = self.callbacks(registry, node);
             self.call_ui(id, ui, node, &inputs);
-            self.store(id, node, inputs, outputs);
+        }
+    }
+
+    fn callbacks(
+        &self,
+        registry: &NodeRegistry,
+        node: &crate::graph::Node,
+    ) -> (Option<Function>, Option<Function>, Option<Function>) {
+        match registry
+            .kind(node.kind)
+            .and_then(|kind| self.scripts.get(&kind.name))
+        {
+            Some(script) => (
+                script.init.clone(),
+                script.evaluate.clone(),
+                script.ui.clone(),
+            ),
+            None => (None, None, None),
         }
     }
 
@@ -421,7 +447,9 @@ impl LuauEngine {
         if let Some(values) = values {
             for (key, value) in &values {
                 if let Err(error) = table.set(key.as_str(), value.as_str()) {
-                    self.fail(format!("поле {key}: {error}"));
+                    self.fail(
+                        rust_i18n::t!("error.field", key = key.as_str(), error = error).to_string(),
+                    );
                 }
             }
         }
@@ -482,43 +510,6 @@ impl LuauEngine {
         result
     }
 
-    fn load_script(&self, path: &Path) -> Result<(KindSpec, Script), String> {
-        let source = fs::read_to_string(path).map_err(|error| format!("{error}"))?;
-        let label = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("script")
-            .to_owned();
-
-        let table: Table = self
-            .lua
-            .load(&source)
-            .set_name(label)
-            .eval()
-            .map_err(|error| error.to_string())?;
-
-        let name = field::<String>(&table, "name")?.unwrap_or_else(|| file_stem(path));
-        let category = field::<String>(&table, "category")?.unwrap_or_else(|| "Lua".to_owned());
-        let inputs = field::<Vec<String>>(&table, "inputs")?.unwrap_or_default();
-        let outputs = field::<Vec<String>>(&table, "outputs")?.unwrap_or_default();
-
-        let script = Script {
-            init: field::<Function>(&table, "init")?,
-            evaluate: field::<Function>(&table, "evaluate")?,
-            ui: field::<Function>(&table, "ui")?,
-        };
-
-        let spec = KindSpec {
-            name,
-            category,
-            inputs,
-            outputs,
-            script: Some(path.to_path_buf()),
-        };
-
-        Ok((spec, script))
-    }
-
     fn forget_missing(&mut self, graph: &Graph) {
         let live: HashSet<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
         self.outputs.retain(|id, _| live.contains(id));
@@ -549,11 +540,7 @@ impl LuauEngine {
 
         let mut logs = self.logs.borrow_mut();
         logs.push(Log { text, error });
-
-        if logs.len() > MAX_LOGS {
-            let overflow = logs.len() - MAX_LOGS;
-            logs.drain(0..overflow);
-        }
+        trim_logs(&mut logs);
     }
 
     fn prune_messages(&mut self) {
@@ -561,237 +548,11 @@ impl LuauEngine {
     }
 }
 
-fn install(lua: &Lua, logs: &Rc<RefCell<Vec<Log>>>) -> mlua::Result<()> {
-    let sink = Rc::clone(logs);
-    let print = lua.create_function(move |_, args: Variadic<LuaValue>| {
-        let text = args.iter().map(value_text).collect::<Vec<_>>().join(" ");
-        let mut logs = sink.borrow_mut();
-        logs.push(Log { text, error: false });
-
-        if logs.len() > MAX_LOGS {
-            let overflow = logs.len() - MAX_LOGS;
-            logs.drain(0..overflow);
-        }
-
-        Ok(())
-    })?;
-    lua.globals().set("print", print)?;
-
-    let nodera = lua.create_table()?;
-    nodera.set(
-        "read_file",
-        lua.create_function(|_, path: String| Ok(read_file(&path)))?,
-    )?;
-    nodera.set(
-        "write_file",
-        lua.create_function(|_, (path, text): (String, String)| {
-            Ok(write_file(&path, &text))
-        })?,
-    )?;
-    nodera.set(
-        "file_exists",
-        lua.create_function(|_, path: String| {
-            Ok(resolve_path(&path).is_ok_and(|full| full.exists()))
-        })?,
-    )?;
-    lua.globals().set("nodera", nodera)?;
-
-    Ok(())
-}
-
-fn value_text(value: &LuaValue) -> String {
-    match value {
-        LuaValue::Nil => "nil".to_owned(),
-        LuaValue::Boolean(value) => value.to_string(),
-        LuaValue::Integer(value) => value.to_string(),
-        LuaValue::Number(value) => value.to_string(),
-        LuaValue::String(value) => value.to_string_lossy(),
-        other => format!("<{}>", other.type_name()),
+fn trim_logs(logs: &mut Vec<Log>) {
+    if logs.len() > MAX_LOGS {
+        let overflow = logs.len() - MAX_LOGS;
+        logs.drain(0..overflow);
     }
-}
-
-fn resolve_path(path: &str) -> Result<PathBuf, String> {
-    if path.trim().is_empty() {
-        return Err("пустой путь".to_owned());
-    }
-
-    let candidate = Path::new(path);
-
-    if candidate.is_absolute() {
-        return Err(format!("путь должен быть относительным: {path}"));
-    }
-
-    if candidate
-        .components()
-        .any(|component| component == Component::ParentDir)
-    {
-        return Err(format!("путь не может содержать '..': {path}"));
-    }
-
-    let base = std::env::current_dir().map_err(|error| error.to_string())?;
-    Ok(base.join(candidate))
-}
-
-fn read_file(path: &str) -> (Option<String>, Option<String>) {
-    let full = match resolve_path(path) {
-        Ok(full) => full,
-        Err(error) => return (None, Some(error)),
-    };
-
-    if let Ok(meta) = fs::metadata(&full)
-        && meta.len() > MAX_READ
-    {
-        return (None, Some(format!("{}: файл больше 8 МБ", full.display())));
-    }
-
-    match fs::read_to_string(&full) {
-        Ok(text) => (Some(text), None),
-        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
-    }
-}
-
-fn write_file(path: &str, text: &str) -> (Option<bool>, Option<String>) {
-    let full = match resolve_path(path) {
-        Ok(full) => full,
-        Err(error) => return (None, Some(error)),
-    };
-
-    if let Some(parent) = full.parent()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        return (None, Some(format!("{}: {error}", parent.display())));
-    }
-
-    match fs::write(&full, text) {
-        Ok(()) => (Some(true), None),
-        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
-    }
-}
-
-fn field<T: mlua::FromLua>(table: &Table, key: &str) -> Result<Option<T>, String> {
-    table
-        .get::<Option<T>>(key)
-        .map_err(|error| format!("{key}: {error}"))
-}
-
-fn outputs_from(result: MultiValue, names: &[String]) -> Vec<Value> {
-    if names.is_empty() {
-        return Vec::new();
-    }
-
-    if let Some(LuaValue::Table(table)) = result.front()
-        && result.len() == 1
-    {
-        return outputs_from_table(table, names);
-    }
-
-    result.iter().take(names.len()).map(Value::from_lua).collect()
-}
-
-fn outputs_from_table(table: &Table, names: &[String]) -> Vec<Value> {
-    let mut values = vec![Value::Nil; names.len()];
-    let mut named = false;
-
-    for (index, name) in names.iter().enumerate() {
-        match table.get::<LuaValue>(name.as_str()) {
-            Ok(LuaValue::Nil) => {}
-            Ok(value) => {
-                values[index] = Value::from_lua(&value);
-                named = true;
-            }
-            Err(_) => {}
-        }
-    }
-
-    if named {
-        return values;
-    }
-
-    for (index, value) in table
-        .clone()
-        .sequence_values::<LuaValue>()
-        .filter_map(Result::ok)
-        .enumerate()
-    {
-        if index >= values.len() {
-            break;
-        }
-        values[index] = Value::from_lua(&value);
-    }
-
-    values
-}
-
-fn evaluation_order(graph: &Graph) -> Vec<NodeId> {
-    let mut pending: HashMap<NodeId, usize> = graph
-        .nodes
-        .iter()
-        .map(|node| (node.id, 0usize))
-        .collect();
-
-    for link in &graph.links {
-        if link.from.node != link.to.node
-            && let Some(count) = pending.get_mut(&link.to.node)
-        {
-            *count += 1;
-        }
-    }
-
-    let mut queue: Vec<NodeId> = graph
-        .nodes
-        .iter()
-        .filter(|node| pending[&node.id] == 0)
-        .map(|node| node.id)
-        .collect();
-
-    let mut order = Vec::with_capacity(graph.nodes.len());
-    let mut seen = HashSet::new();
-
-    while let Some(id) = queue.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        order.push(id);
-
-        for link in graph.links.iter().filter(|link| link.from.node == id) {
-            if let Some(count) = pending.get_mut(&link.to.node) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    queue.push(link.to.node);
-                }
-            }
-        }
-    }
-
-    for node in &graph.nodes {
-        if seen.insert(node.id) {
-            order.push(node.id);
-        }
-    }
-
-    order
-}
-
-fn script_files(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "luau"))
-        .collect();
-
-    files.sort();
-    files
-}
-
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("script")
-        .to_owned()
 }
 
 fn now_ms() -> u64 {
@@ -803,6 +564,9 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use super::*;
 
     const CONST: &str = r#"
@@ -929,7 +693,7 @@ return {{
         );
         assert!(
             matches!(&elements[1], Element::Image { source, height, .. }
-                if source == "assets/logo.png" && *height == 40.0)
+                if source == &crate::elements::ImageSource::Path("assets/logo.png".to_owned()) && *height == 40.0)
         );
         assert!((crate::elements::height(elements) - 73.55).abs() < 1e-9);
     }
@@ -949,6 +713,29 @@ return {{
                 .messages()
                 .any(|(text, error)| error && text.starts_with("ui:"))
         );
+    }
+
+    #[test]
+    fn a_stopped_engine_still_refreshes_the_node_bodies() {
+        let dir = scratch("ui-idle");
+        let ui = r#"function(inputs)
+        return {
+            { type = "text", value = "idle " .. tostring(inputs.value) },
+            { type = "file_input", key = "path" },
+        }
+    end"#;
+
+        let (mut engine, registry, graph, panel) = with_panel(&dir, ui);
+        engine.reset();
+        assert!(engine.elements(panel).is_empty());
+
+        engine.refresh_ui(&graph, &registry, true);
+
+        assert_eq!(engine.elements(panel).len(), 2);
+        assert!(matches!(
+            &engine.elements(panel)[1],
+            Element::FileInput { key, .. } if key == "path"
+        ));
     }
 
     #[test]
@@ -1090,28 +877,36 @@ return {
     }
 
     #[test]
-    fn scripts_can_read_and_write_files_but_not_escape_the_project() {
+    fn scripts_read_and_write_files_including_absolute_paths() {
         let dir = scratch("files");
+        let absolute = std::env::temp_dir()
+            .join(format!("nodera-luau-{}.txt", std::process::id()))
+            .to_string_lossy()
+            .replace('\\', "/");
+
         written(
             &dir,
             "fileapi.luau",
-            r#"
-return {
+            &format!(
+                r#"
+return {{
     name = "FileApi",
     category = "Test",
-    outputs = { "written", "read", "escaped" },
+    outputs = {{ "written", "read", "outside" }},
     evaluate = function()
         local ok = nodera.write_file(".build/luau-tests/files/box.txt", "hello")
         local text = nodera.read_file(".build/luau-tests/files/box.txt")
-        local outside, err = nodera.read_file("../outside.txt")
-        return {
+        local wrote = nodera.write_file("{absolute}", "far")
+        local outside = nodera.read_file("{absolute}")
+        return {{
             written = ok == true,
             read = text,
-            escaped = outside == nil and err ~= nil,
-        }
+            outside = wrote == true and outside == "far",
+        }}
     end,
-}
-"#,
+}}
+"#
+            ),
         );
 
         let mut engine = LuauEngine::new(&dir);
@@ -1120,7 +915,11 @@ return {
         engine.scan(&mut registry, &mut graph, true);
 
         let id = registry
-            .instantiate(&mut graph, registry.id_of("FileApi").expect("FileApi"), (0.0, 0.0))
+            .instantiate(
+                &mut graph,
+                registry.id_of("FileApi").expect("FileApi"),
+                (0.0, 0.0),
+            )
             .expect("file api node");
 
         engine.evaluate(&graph, &registry, true);
@@ -1131,5 +930,6 @@ return {
         assert_eq!(lines[2].1, Value::Bool(true));
 
         let _ = fs::remove_file(dir.join("box.txt"));
+        let _ = fs::remove_file(&absolute);
     }
 }

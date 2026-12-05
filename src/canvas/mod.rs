@@ -1,18 +1,43 @@
 mod draw;
 mod input;
 mod palette;
-mod state;
+pub mod state;
 mod textures;
 mod transform;
 mod widgets;
 
-use state::{CanvasState, Playback};
+pub use state::Run;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use egui::{Align2, FontId, Rect, Sense};
+use rust_i18n::t;
+
+use state::CanvasState;
 use textures::Textures;
 use transform::CanvasTransform;
 
+use crate::elements::FileMode;
 use crate::graph::{Graph, NodeId};
+use crate::history::History;
 use crate::luau::LuauEngine;
 use crate::nodes::NodeRegistry;
+use crate::project::Project;
+use crate::ui::dialog;
+
+const FIELD_TRACK: egui::Color32 = egui::Color32::from_rgb(48, 48, 56);
+const FIELD_TEXT: egui::Color32 = egui::Color32::from_rgb(215, 215, 220);
+const BROWSE_MIN: f32 = 9.0;
+const BROWSE_MAX: f32 = 42.0;
+const RUN_SLICE: Duration = Duration::from_millis(12);
+
+pub struct Field {
+    pub node: NodeId,
+    pub key: String,
+    pub rect: Rect,
+    pub mode: Option<FileMode>,
+}
 
 pub struct CVanvas {
     pub state: CanvasState,
@@ -20,6 +45,7 @@ pub struct CVanvas {
     pub registry: NodeRegistry,
     pub engine: LuauEngine,
     pub textures: Textures,
+    pub history: History,
 }
 
 impl Default for CVanvas {
@@ -55,6 +81,7 @@ impl CVanvas {
             registry,
             engine,
             textures: Textures::new("nodes"),
+            history: History::new(),
         }
     }
 
@@ -67,22 +94,34 @@ impl CVanvas {
 
         self.engine.scan(&mut self.registry, &mut self.graph, false);
 
+        if self.state.is_running() {
+            self.step_run();
+            ui.ctx().request_repaint();
+        } else {
+            self.engine.refresh_ui(&self.graph, &self.registry, false);
+        }
+
+        self.textures.poll(ui.ctx());
         self.sync_bodies();
 
         let transform = CanvasTransform::new(rect, self.state.zoom, self.state.offset);
         draw::render_background(&painter, &transform);
 
         let fields = self.field_placements(&transform);
-        let overlays: Vec<egui::Rect> = fields.iter().map(|(_, _, rect)| *rect).collect();
+        let overlays: Vec<Rect> = fields.iter().map(|field| field.rect).collect();
 
         input::handle_interaction(
             &mut self.state,
             &mut self.graph,
-            &self.registry,
+            &input::Scene {
+                registry: &self.registry,
+                fields: self.engine.fields(),
+                overlays: &overlays,
+            },
+            &mut self.history,
             ui,
             &response,
             &transform,
-            &overlays,
         );
 
         draw::render_graph(
@@ -101,52 +140,77 @@ impl CVanvas {
         self.controls(ui, rect);
     }
 
-    fn field_placements(
-        &self,
-        transform: &CanvasTransform,
-    ) -> Vec<(NodeId, String, egui::Rect)> {
+    fn field_placements(&self, transform: &CanvasTransform) -> Vec<Field> {
         let mut placed = Vec::new();
 
         for node in &self.graph.nodes {
             for item in widgets::layout(node, self.engine.elements(node.id), transform) {
-                if let crate::elements::Element::TextInput { key, .. }
-                | crate::elements::Element::NumberInput { key, .. } = item.element
-                    && !key.is_empty()
-                {
-                    placed.push((node.id, key.clone(), item.rect));
-                }
+                let mode = match item.element {
+                    crate::elements::Element::TextInput { key, .. }
+                    | crate::elements::Element::NumberInput { key, .. } => {
+                        if key.is_empty() {
+                            continue;
+                        }
+                        None
+                    }
+                    crate::elements::Element::FileInput { key, mode, .. } => {
+                        if key.is_empty() {
+                            continue;
+                        }
+                        Some(*mode)
+                    }
+                    _ => continue,
+                };
+
+                let key = match item.element {
+                    crate::elements::Element::TextInput { key, .. }
+                    | crate::elements::Element::NumberInput { key, .. }
+                    | crate::elements::Element::FileInput { key, .. } => key.clone(),
+                    _ => continue,
+                };
+
+                placed.push(Field {
+                    node: node.id,
+                    key,
+                    rect: item.rect,
+                    mode,
+                });
             }
         }
 
         placed
     }
 
-    fn render_fields(
-        &mut self,
-        ui: &mut egui::Ui,
-        transform: &CanvasTransform,
-        fields: &[(NodeId, String, egui::Rect)],
-    ) {
+    fn render_fields(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform, fields: &[Field]) {
         let scale = transform.scale;
         let clip = ui.clip_rect();
-        let edits: Vec<(NodeId, String, egui::Rect)> = fields
+        let edits: Vec<(NodeId, String, Rect, Option<FileMode>)> = fields
             .iter()
-            .filter(|(_, _, rect)| rect.intersects(clip))
-            .cloned()
+            .filter(|field| field.rect.intersects(clip))
+            .map(|field| (field.node, field.key.clone(), field.rect, field.mode))
             .collect();
 
-        for (id, key, rect) in edits {
-            let mut text = self.engine.field(id, &key).unwrap_or("").to_owned();
+        for (node, key, rect, mode) in edits {
+            let mut text = self.engine.field(node, &key).unwrap_or("").to_owned();
             let inner = rect.shrink(3.0 * scale);
+            let browse = mode.is_some() && inner.width() > BROWSE_MAX;
+            let button = (crate::elements::FILE_BUTTON_WIDTH as f32 * scale)
+                .clamp(BROWSE_MIN, BROWSE_MAX);
+            let edit_rect = if browse {
+                Rect::from_min_max(inner.min, egui::pos2(inner.max.x - button - 3.0, inner.max.y))
+            } else {
+                inner
+            };
 
             let response = ui
                 .scope(|ui| {
-                    ui.style_mut().text_styles.insert(
-                        egui::TextStyle::Body,
-                        egui::FontId::proportional(13.0 * scale),
-                    );
+                    let pixels = transform::font_px(13.0, scale).unwrap_or(transform::MIN_TEXT_PX);
+                    ui.style_mut()
+                        .text_styles
+                        .insert(egui::TextStyle::Body, egui::FontId::proportional(pixels));
+
                     ui.put(
-                        inner,
+                        edit_rect,
                         egui::TextEdit::singleline(&mut text)
                             .frame(egui::Frame::NONE)
                             .font(egui::TextStyle::Body),
@@ -155,7 +219,43 @@ impl CVanvas {
                 .inner;
 
             if response.changed() {
-                self.engine.set_field(id, &key, text);
+                self.engine.set_field(node, &key, text);
+            }
+
+            if !browse {
+                continue;
+            }
+
+            let rect = Rect::from_min_max(
+                egui::pos2(inner.max.x - button, inner.min.y),
+                egui::pos2(inner.max.x, inner.max.y),
+            );
+            let response = ui.allocate_rect(rect, Sense::click());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 2.0 * scale, FIELD_TRACK);
+
+            if let Some(pixels) = transform::font_px(11.0, scale) {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    FontId::proportional(pixels),
+                    FIELD_TEXT,
+                );
+            }
+
+            if !response.clicked() {
+                continue;
+            }
+
+            let picked = match mode {
+                Some(FileMode::Save) => dialog::pick_target(),
+                _ => dialog::pick_source(),
+            };
+
+            if let Some(path) = picked {
+                self.engine
+                    .set_field(node, &key, path.to_string_lossy().into_owned());
             }
         }
     }
@@ -167,26 +267,104 @@ impl CVanvas {
     }
 
     pub fn play(&mut self) {
-        self.state.playback = Playback::Playing;
-        self.engine.evaluate(&self.graph, &self.registry, true);
+        self.engine.reset();
+        let order = self.engine.begin_run(&self.graph);
+        self.state.start_run();
+        self.state.run = Some(Run::new(order));
+        self.step_run();
         self.sync_bodies();
     }
 
-    pub fn pause(&mut self) {
-        self.state.playback = Playback::Paused;
-    }
-
     pub fn stop(&mut self) {
-        self.state.playback = Playback::Stopped;
-        self.engine.reset();
+        self.state.finish_run();
     }
 
-    pub fn save_project(&self, path: &std::path::Path) -> Result<(), String> {
-        crate::project::save(&self.graph, &self.registry, path)
+    pub fn close(&mut self) {
+        self.graph = Graph::new();
+        self.history = History::new();
+        self.engine.clear();
+        self.textures.clear();
+
+        let snap_position = self.state.snap_position;
+        let snap_size = self.state.snap_size;
+        self.state = CanvasState::default();
+        self.state.snap_position = snap_position;
+        self.state.snap_size = snap_size;
     }
 
-    pub fn load_project(&mut self, path: &std::path::Path) -> Result<(), String> {
+    fn step_run(&mut self) {
+        let started = Instant::now();
+
+        loop {
+            if self.state.run.as_ref().is_some_and(Run::done) {
+                self.state.finish_run();
+                return;
+            }
+
+            let Some(id) = self.state.run.as_mut().and_then(Run::advance) else {
+                return;
+            };
+
+            self.engine.evaluate_node(&self.graph, &self.registry, id);
+
+            if started.elapsed() >= RUN_SLICE {
+                return;
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> String {
+        input::snapshot(&self.graph, &self.registry, self.engine.fields())
+    }
+
+    pub fn commit(&mut self, before: &str) {
+        let after = self.snapshot();
+        self.history.record(before, &after);
+    }
+
+    pub fn save_project(&self, path: &Path) -> Result<(), String> {
+        crate::project::save(&self.graph, &self.registry, self.engine.fields(), path)
+    }
+
+    pub fn load_project(&mut self, path: &Path) -> Result<(), String> {
+        let before = self.snapshot();
         let project = crate::project::load(path)?;
+
+        self.install(project);
+        self.commit(&before);
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(text) = self.history.undo(&self.snapshot()) else {
+            self.engine.notify(t!("message.history_empty").to_string());
+            return false;
+        };
+
+        self.restore(&text);
+        self.engine.notify(t!("message.undone").to_string());
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(text) = self.history.redo(&self.snapshot()) else {
+            self.engine.notify(t!("message.history_full").to_string());
+            return false;
+        };
+
+        self.restore(&text);
+        self.engine.notify(t!("message.redone").to_string());
+        true
+    }
+
+    fn restore(&mut self, text: &str) {
+        match crate::project::parse(text, "history") {
+            Ok(project) => self.install(project),
+            Err(error) => self.engine.report(error),
+        }
+    }
+
+    fn install(&mut self, project: Project) {
         let mut graph = Graph::new();
         let mut missing: Vec<String> = Vec::new();
         let mut restored = 0;
@@ -207,6 +385,7 @@ impl CVanvas {
                 kind,
                 spec.name.clone(),
                 node.position,
+                node.size,
                 &inputs,
                 &outputs,
             );
@@ -218,40 +397,24 @@ impl CVanvas {
         }
 
         self.graph = graph;
-        self.state.selected = None;
+        self.state.selection.clear();
+        self.state.drag = state::DragMode::None;
+        self.state.run = None;
         self.engine.reset();
+        self.engine.restore_fields(restored_fields(&project.fields, &self.graph));
         self.sync_bodies();
-        self.engine.notify(format!("проект: загружено нод {restored}"));
+        self.engine.notify(
+            t!("message.project_loaded", count = restored).to_string(),
+        );
 
         if !missing.is_empty() {
-            self.engine
-                .notify(format!("нет типов: {}", missing.join(", ")));
+            self.engine.notify(
+                t!("message.missing_types", list = missing.join(", ")).to_string(),
+            );
         }
-
-        Ok(())
     }
 
-    pub fn transport(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            if crate::ui::button(ui, "Play", self.state.playback.is_playing()).clicked() {
-                self.play();
-            }
-
-            if crate::ui::button(ui, "Pause", self.state.playback == Playback::Paused).clicked() {
-                self.pause();
-            }
-
-            if crate::ui::button(ui, "Stop", self.state.playback == Playback::Stopped).clicked() {
-                self.stop();
-            }
-        });
-
-        ui.add_space(6.0);
-    }
-
-    fn controls(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Self {
             state,
             graph,
@@ -265,7 +428,7 @@ impl CVanvas {
                 ui.horizontal(|ui| {
                     let mut picked = None;
 
-                    let _ = ui.menu_button("+ node", |ui| {
+                    let _ = ui.menu_button(t!("canvas.node_button"), |ui| {
                         picked = palette::render(ui, registry, &mut state.palette_filter);
                     });
 
@@ -275,7 +438,7 @@ impl CVanvas {
                         let world = transform.to_world(state.rect.center());
 
                         if let Some(id) = registry.instantiate(graph, kind, world) {
-                            state.selected = Some(id);
+                            state.select_only(id);
                         }
                     }
 
@@ -293,16 +456,35 @@ impl CVanvas {
     }
 }
 
+fn restored_fields(fields: &[crate::project::SavedField], graph: &Graph) -> crate::project::Fields {
+    fields
+        .iter()
+        .filter(|field| graph.node(field.node).is_some())
+        .fold(crate::project::Fields::new(), |mut map, field| {
+            map.entry(field.node)
+                .or_default()
+                .insert(field.key.clone(), field.value.clone());
+            map
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elements::{Element, ImageSource};
+    use crate::graph::PortKind;
     use crate::luau::Value;
+    use std::sync::Arc;
 
     fn screen() -> egui::Rect {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
     }
 
-    fn frame(canvas: &mut CVanvas, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    fn frame(
+        canvas: &mut CVanvas,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(screen()),
             events,
@@ -328,7 +510,12 @@ mod tests {
         }
     }
 
-    fn click(canvas: &mut CVanvas, ctx: &egui::Context, pos: egui::Pos2, button: egui::PointerButton) {
+    fn click(
+        canvas: &mut CVanvas,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) {
         frame(canvas, ctx, vec![egui::Event::PointerMoved(pos)]);
         frame(
             canvas,
@@ -348,6 +535,43 @@ mod tests {
         );
     }
 
+    fn drag(canvas: &mut CVanvas, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+        let middle = from + (to - from) * 0.5;
+
+        frame(canvas, ctx, vec![egui::Event::PointerMoved(from)]);
+        frame(
+            canvas,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(from),
+                self::button(from, egui::PointerButton::Primary, true),
+            ],
+        );
+
+        for step in [middle, to] {
+            frame(canvas, ctx, vec![egui::Event::PointerMoved(step)]);
+        }
+
+        frame(
+            canvas,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(to),
+                self::button(to, egui::PointerButton::Primary, false),
+            ],
+        );
+    }
+
+    fn position(canvas: &CVanvas, title: &str) -> (f64, f64) {
+        canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.title == title)
+            .map(|node| node.position)
+            .unwrap_or_else(|| panic!("{title}"))
+    }
+
     #[test]
     fn a_graph_is_evaluated_once_per_play_press() {
         let ctx = egui::Context::default();
@@ -365,7 +589,7 @@ mod tests {
             .expect("Add node")
             .id;
 
-        assert_eq!(canvas.state.playback, Playback::Stopped);
+        assert!(!canvas.state.is_running());
         assert!(canvas.engine.lines(add).is_empty());
 
         frame(&mut canvas, &ctx, Vec::new());
@@ -377,6 +601,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "result");
         assert!(matches!(lines[0].1, Value::Number(_)));
+        assert!(!canvas.state.is_running());
 
         for _ in 0..3 {
             frame(&mut canvas, &ctx, Vec::new());
@@ -385,18 +610,11 @@ mod tests {
 
         canvas.play();
         assert_eq!(canvas.engine.lines(add).len(), 1);
-
-        canvas.pause();
-        frame(&mut canvas, &ctx, Vec::new());
-        assert_eq!(canvas.engine.lines(add).len(), 1);
-
-        canvas.stop();
-        assert_eq!(canvas.state.playback, Playback::Stopped);
-        assert!(canvas.engine.lines(add).is_empty());
+        assert!(!canvas.state.is_running());
     }
 
     #[test]
-    fn a_pause_freezes_the_state_and_a_stop_clears_it() {
+    fn a_play_starts_the_values_from_scratch_and_a_stop_keeps_them() {
         let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
 
@@ -413,17 +631,40 @@ mod tests {
         frame(&mut canvas, &ctx, Vec::new());
         assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(1.0));
 
-        canvas.play();
-        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(2.0));
-
-        canvas.pause();
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        frame(&mut canvas, &ctx, Vec::new());
-        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(2.0));
-
         canvas.stop();
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(1.0));
+
         canvas.play();
         assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_run_started_by_hand_walks_the_graph_over_frames_and_ends() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let order = canvas.engine.begin_run(&canvas.graph);
+
+        assert!(order.len() >= 3);
+
+        canvas.state.run = Some(Run::new(order));
+        assert!(canvas.state.is_running());
+
+        frame(&mut canvas, &ctx, Vec::new());
+
+        assert!(!canvas.state.is_running());
+
+        for title in ["Source", "Add"] {
+            let id = canvas
+                .graph
+                .nodes
+                .iter()
+                .find(|node| node.title == title)
+                .expect(title)
+                .id;
+
+            assert!(!canvas.engine.lines(id).is_empty(), "{title}");
+        }
     }
 
     #[test]
@@ -439,12 +680,23 @@ mod tests {
 
         let before = canvas.graph.node(preview).expect("node").height();
         canvas.play();
+
+        for _ in 0..400 {
+            frame(&mut canvas, &ctx, Vec::new());
+
+            if canvas.textures.loaded("assets/logo.png") {
+                break;
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
         let output = frame(&mut canvas, &ctx, Vec::new());
 
         assert!(!canvas.engine.elements(preview).is_empty());
         assert!(canvas.graph.node(preview).expect("node").height() > before);
         assert_eq!(
-            canvas.textures.get(&ctx, "assets/logo.png").expect("texture").1,
+            canvas.textures.get("assets/logo.png").expect("texture").1,
             [128, 128]
         );
         assert!(output.shapes.iter().any(|clipped| matches!(
@@ -457,7 +709,10 @@ mod tests {
     fn a_text_input_node_produces_an_editable_field() {
         let mut canvas = CVanvas::new();
 
-        let kind = canvas.registry.id_of("Text Input").expect("Text Input script");
+        let kind = canvas
+            .registry
+            .id_of("Text Input")
+            .expect("Text Input script");
         let node = canvas
             .registry
             .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
@@ -468,15 +723,236 @@ mod tests {
         let fields = canvas.field_placements(&transform);
 
         assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].0, node);
-        assert_eq!(fields[0].1, "text");
-        assert!(fields[0].2.width() > 0.0 && fields[0].2.height() > 0.0);
+        assert_eq!(fields[0].node, node);
+        assert_eq!(fields[0].key, "text");
+        assert!(fields[0].mode.is_none());
+        assert!(fields[0].rect.width() > 0.0 && fields[0].rect.height() > 0.0);
 
         canvas.engine.set_field(node, "text", "abc");
         canvas.play();
         assert_eq!(
             canvas.engine.lines(node)[0].1,
             Value::Text("abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn typing_into_a_field_keeps_the_text() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Text Input").expect("Text Input script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("text input node");
+
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform = CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset);
+        let field = canvas.field_placements(&transform)[0].rect.center();
+
+        click(&mut canvas, &ctx, field, egui::PointerButton::Primary);
+
+        for letter in ["h", "i"] {
+            frame(&mut canvas, &ctx, vec![egui::Event::Text(letter.to_owned())]);
+        }
+
+        assert_eq!(canvas.engine.field(node, "text"), Some("hi"));
+    }
+
+    #[test]
+    fn a_port_wins_over_the_resize_handle_under_it() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Read File").expect("Read File script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("read file node");
+
+        frame(&mut canvas, &ctx, Vec::new());
+        let transform = CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset);
+        let (px, py) = canvas
+            .graph
+            .node(node)
+            .expect("node")
+            .port_position(PortKind::Input, 0);
+        let point = transform.to_screen(px, py);
+
+        frame(&mut canvas, &ctx, vec![egui::Event::PointerMoved(point)]);
+
+        assert_eq!(canvas.state.hovered_port.map(|port| port.node), Some(node));
+        assert!(canvas.state.hovered_handle.is_none());
+
+        frame(
+            &mut canvas,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(point),
+                button(point, egui::PointerButton::Primary, true),
+            ],
+        );
+
+        assert!(matches!(canvas.state.drag, state::DragMode::NewLink { .. }));
+    }
+
+    #[test]
+    fn a_saved_project_brings_the_typed_text_back() {
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Text Input").expect("Text Input script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("text input node");
+        canvas.engine.set_field(node, "text", "hello | world");
+
+        let path = std::env::temp_dir().join(format!("nodera-fields-{}.nodera", std::process::id()));
+        canvas.save_project(&path).expect("save");
+
+        canvas.close();
+        assert_eq!(canvas.engine.field(node, "text"), None);
+
+        canvas.load_project(&path).expect("load");
+        assert_eq!(canvas.engine.field(node, "text"), Some("hello | world"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn raw_bytes_from_a_file_reach_the_image_node() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let reader_kind = canvas.registry.id_of("Read Bytes").expect("Read Bytes script");
+        let viewer_kind = canvas.registry.id_of("View Image").expect("View Image script");
+        let reader = canvas
+            .registry
+            .instantiate(&mut canvas.graph, reader_kind, (0.0, 0.0))
+            .expect("read bytes node");
+        let viewer = canvas
+            .registry
+            .instantiate(&mut canvas.graph, viewer_kind, (240.0, 0.0))
+            .expect("view image node");
+
+        canvas.graph.link(reader, 0, viewer, 0);
+        canvas
+            .engine
+            .set_field(reader, "path", "nodes/assets/logo.png");
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let data = canvas
+            .engine
+            .elements(viewer)
+            .iter()
+            .find_map(|element| match element {
+                Element::Image {
+                    source: ImageSource::Bytes(data),
+                    ..
+                } => Some(Arc::clone(data)),
+                _ => None,
+            })
+            .expect("image bytes");
+
+        assert!(data.starts_with(&[0x89, b'P', b'N', b'G']), "{:?}", &data[..4]);
+        assert_eq!(image_size(&mut canvas, &ctx, &data), Some([128, 128]));
+    }
+
+    fn image_size(canvas: &mut CVanvas, ctx: &egui::Context, data: &[u8]) -> Option<[usize; 2]> {
+        for _ in 0..400 {
+            canvas.textures.poll(ctx);
+
+            if let Some((_, size)) = canvas.textures.get_bytes(data) {
+                return Some(size);
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        None
+    }
+
+    #[test]
+    fn a_file_node_produces_a_field_with_a_browse_button() {
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Read File").expect("Read File script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("read file node");
+
+        canvas.play();
+        let transform = CanvasTransform::new(screen(), 1.0, egui::Vec2::ZERO);
+        let fields = canvas.field_placements(&transform);
+
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].node, node);
+        assert_eq!(fields[0].key, "path");
+        assert_eq!(fields[0].mode, Some(FileMode::Open));
+    }
+
+    #[test]
+    fn a_file_field_draws_a_browse_button() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Read File").expect("Read File script");
+        canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("read file node");
+        canvas.play();
+
+        let found = frame(&mut canvas, &ctx, Vec::new())
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<String>>();
+
+        assert!(found.iter().any(|text| text == "…"), "{found:?}");
+        assert!(found.iter().any(|text| text == "path"), "{found:?}");
+    }
+
+    #[test]
+    fn a_freshly_placed_node_shows_its_fields_before_the_first_run() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Read File").expect("Read File script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("read file node");
+
+        assert!(!canvas.state.is_running());
+        assert!(canvas.engine.elements(node).is_empty());
+
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform = CanvasTransform::new(screen(), 1.0, egui::Vec2::ZERO);
+        let fields = canvas.field_placements(&transform);
+
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].node, node);
+        assert_eq!(fields[0].key, "path");
+        assert_eq!(fields[0].mode, Some(FileMode::Open));
+        assert!(fields[0].rect.height() > 4.0);
+
+        let node = canvas.graph.node(node).expect("node");
+        let (x, y) = node.port_position(crate::graph::PortKind::Input, 0);
+        let port = transform.to_screen(x, y);
+
+        assert!(
+            fields[0].rect.min.y > port.y,
+            "the field must sit under the port row"
         );
     }
 
@@ -493,7 +969,7 @@ mod tests {
         canvas.play();
 
         let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
-        let point = canvas.field_placements(&transform)[0].2.center();
+        let point = canvas.field_placements(&transform)[0].rect.center();
 
         frame(&mut canvas, &ctx, vec![egui::Event::PointerMoved(point)]);
         frame(
@@ -574,6 +1050,90 @@ mod tests {
     }
 
     #[test]
+    fn a_box_drag_selects_every_node_it_covers() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(100.0, 100.0),
+            egui::pos2(600.0, 520.0),
+        );
+
+        assert_eq!(canvas.state.selected_ids().len(), 3);
+        assert!(canvas.state.drag.is_idle());
+    }
+
+    #[test]
+    fn dragging_one_of_many_selected_nodes_moves_them_all() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(100.0, 100.0),
+            egui::pos2(600.0, 520.0),
+        );
+
+        let before: Vec<(f64, f64)> = canvas
+            .graph
+            .nodes
+            .iter()
+            .map(|node| node.position)
+            .collect();
+        let source = position(&canvas, "Source");
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(200.0, 230.0),
+            egui::pos2(250.0, 230.0),
+        );
+
+        assert_eq!(canvas.state.selected_ids().len(), 3);
+
+        for (node, was) in canvas.graph.nodes.iter().zip(before) {
+            assert!(
+                (node.position.0 - (was.0 + 50.0)).abs() < 0.5,
+                "{}: {:?} вместо {:?}",
+                node.title,
+                node.position,
+                (was.0 + 50.0, was.1)
+            );
+            assert!((node.position.1 - was.1).abs() < 0.5);
+        }
+
+        assert!((position(&canvas, "Source").0 - (source.0 + 50.0)).abs() < 0.5);
+        assert!(canvas.history.can_undo());
+    }
+
+    #[test]
+    fn a_move_is_a_single_undo_step() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let before = position(&canvas, "Source");
+        let from = canvas.graph.nodes.len();
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(200.0, 230.0),
+            egui::pos2(280.0, 230.0),
+        );
+
+        assert_eq!(canvas.graph.nodes.len(), from);
+        assert!((position(&canvas, "Source").0 - (before.0 + 80.0)).abs() < 0.5);
+
+        canvas.undo();
+        assert!((position(&canvas, "Source").0 - before.0).abs() < 0.5);
+
+        canvas.redo();
+        assert!((position(&canvas, "Source").0 - (before.0 + 80.0)).abs() < 0.5);
+    }
+
+    #[test]
     fn a_double_click_finds_the_script_of_a_node() {
         let mut canvas = CVanvas::new();
         let number_kind = canvas.registry.id_of("Number").expect("Number builtin");
@@ -582,35 +1142,116 @@ mod tests {
             .instantiate(&mut canvas.graph, number_kind, (0.0, 300.0))
             .expect("number node");
 
-        let node = |title: &str| {
-            canvas
+        let probe = |canvas: &CVanvas, title: &str| {
+            let position = canvas
                 .graph
                 .nodes
                 .iter()
                 .find(|node| node.title == title)
                 .unwrap_or_else(|| panic!("{title}"))
+                .position;
+
+            (position.0 + 10.0, position.1 + 40.0)
         };
 
-        let output = node("Output");
         let path = input::source_path(
             &canvas.graph,
             &canvas.registry,
-            (output.position.0 + 10.0, output.position.1 + 40.0),
+            probe(&canvas, "Output"),
         )
         .expect("script path");
         assert!(path.ends_with("output.luau"), "{}", path.display());
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.is_file(), "{}", path.display());
 
         assert!(
-            input::source_path(
-                &canvas.graph,
-                &canvas.registry,
-                (
-                    canvas.graph.node(number).expect("number").position.0 + 10.0,
-                    canvas.graph.node(number).expect("number").position.1 + 40.0
-                ),
-            )
-            .is_none()
+            input::source_path(&canvas.graph, &canvas.registry, probe(&canvas, "Number")).is_none()
         );
+        assert!(canvas.graph.node(number).is_some());
+    }
+
+    fn size(canvas: &CVanvas, title: &str) -> (f64, f64) {
+        let node = canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.title == title)
+            .unwrap_or_else(|| panic!("{title}"));
+
+        (node.width(), node.height())
+    }
+
+    #[test]
+    fn dragging_the_corner_resizes_the_node_in_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let before = size(&canvas, "Source");
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(305.0, 255.0),
+            egui::pos2(345.0, 295.0),
+        );
+
+        assert_eq!(size(&canvas, "Source"), (before.0 + 40.0, before.1 + 40.0));
+        assert!(canvas.history.can_undo());
+
+        canvas.undo();
+        assert_eq!(size(&canvas, "Source"), before);
+    }
+
+    #[test]
+    fn a_snapped_resize_lands_on_the_grid() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        canvas.state.snap_size = true;
+        let before = size(&canvas, "Source");
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(305.0, 255.0),
+            egui::pos2(342.0, 292.0),
+        );
+
+        let grown = size(&canvas, "Source");
+
+        assert!(grown.0 > before.0 && grown.1 > before.1);
+        assert_eq!(grown.0 % 10.0, 0.0);
+        assert_eq!(grown.1 % 10.0, 0.0);
+    }
+
+    #[test]
+    fn a_snapped_move_lands_on_the_grid() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        canvas.state.snap_position = true;
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(200.0, 230.0),
+            egui::pos2(237.0, 230.0),
+        );
+
+        assert_eq!(position(&canvas, "Source"), (-220.0, 40.0));
+    }
+
+    #[test]
+    fn a_resize_never_shrinks_a_node_below_its_content() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let before = size(&canvas, "Source");
+
+        drag(
+            &mut canvas,
+            &ctx,
+            egui::pos2(305.0, 255.0),
+            egui::pos2(255.0, 205.0),
+        );
+
+        assert_eq!(size(&canvas, "Source"), (before.0 - 50.0, before.1));
     }
 
     #[test]

@@ -2,23 +2,25 @@ use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
 
 use super::state::{CanvasState, DragMode, GRID_STEP_MM};
 use super::textures::Textures;
-use super::transform::CanvasTransform;
+use super::transform::{self, CanvasTransform};
 use super::widgets;
-use crate::WINDOW_BG;
-use crate::graph::{Graph, PORT_RADIUS, PortKind, link_points};
+use crate::app::WINDOW_BG;
+use crate::graph::{Graph, HANDLE_REACH, Handle, PORT_RADIUS, PortKind, link_points};
 use crate::luau::LuauEngine;
 
 const NODE_FILL: Color32 = Color32::from_rgb(30, 30, 34);
 const NODE_HEADER: Color32 = Color32::from_rgb(38, 38, 44);
 const NODE_STROKE: Color32 = Color32::from_rgb(70, 70, 80);
 const NODE_SELECTED: Color32 = Color32::from_rgb(120, 170, 255);
+const NODE_HIGHLIGHT: Color32 = Color32::from_rgb(110, 112, 126);
 const LINK: Color32 = Color32::from_rgb(140, 140, 160);
 const LINK_ACTIVE: Color32 = Color32::from_rgb(120, 170, 255);
 const PORT_INPUT: Color32 = Color32::from_rgb(120, 200, 160);
 const PORT_OUTPUT: Color32 = Color32::from_rgb(230, 170, 90);
 const TEXT: Color32 = Color32::from_rgb(215, 215, 220);
 const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
-const MIN_TEXT_PX: f32 = 6.0;
+const SELECT_BOX_FILL: Color32 = Color32::from_rgba_premultiplied(40, 60, 90, 60);
+const SELECT_BOX_STROKE: Color32 = Color32::from_rgb(120, 170, 255);
 
 pub fn render_background(painter: &Painter, transform: &CanvasTransform) {
     painter.rect_filled(transform.rect, 0.0, WINDOW_BG);
@@ -46,28 +48,44 @@ pub fn render_graph(
         draw_link(painter, transform, from, to, color, width);
     }
 
-    if let DragMode::NewLink { from, cursor } = state.drag
+    if let DragMode::NewLink { from, cursor } = &state.drag
         && let Some(node) = graph.node(from.node)
     {
         let anchor = node.port_position(from.kind, from.index);
         let (start, end) = match from.kind {
-            PortKind::Output => (anchor, cursor),
-            PortKind::Input => (cursor, anchor),
+            PortKind::Output => (anchor, *cursor),
+            PortKind::Input => (*cursor, anchor),
         };
 
         draw_link(painter, transform, start, end, LINK_ACTIVE, 2.0);
     }
 
-    for node in &graph.nodes {
+    let visible: Vec<&crate::graph::Node> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            let (min_x, min_y, max_x, max_y) = node.bounds();
+            Rect::from_two_pos(
+                transform.to_screen(min_x, max_y),
+                transform.to_screen(max_x, min_y),
+            )
+            .intersects(transform.rect)
+        })
+        .collect();
+
+    for node in visible {
         draw_node(
             painter,
             transform,
             node,
-            state.selected == Some(node.id),
-            engine.elements(node.id),
+            state.is_selected(node.id),
+            state.hovered_handle.filter(|(id, _)| *id == node.id).map(|(_, h)| h),
+            engine,
             textures,
         );
     }
+
+    draw_selection_box(painter, transform, state);
 }
 
 pub fn render_readout(
@@ -96,16 +114,17 @@ pub fn render_readout(
         String::new()
     };
 
-    let text = format!(
-        "X: {:.1}  Y: {:.1}{}   nodes: {}  links: {}  scripts: {}   {:.0}%",
-        mouse_x,
-        mouse_y,
-        snapped,
-        graph.nodes.len(),
-        graph.links.len(),
-        engine.script_count(),
-        state.zoom * 100.0,
-    );
+    let text = rust_i18n::t!(
+        "readout",
+        x = format!("{mouse_x:.1}"),
+        y = format!("{mouse_y:.1}"),
+        snapped = snapped,
+        nodes = graph.nodes.len(),
+        links = graph.links.len(),
+        scripts = engine.script_count(),
+        zoom = format!("{:.0}%", state.zoom * 100.0)
+    )
+    .to_string();
 
     painter.text(
         egui::pos2(state.rect.min.x + 10.0, state.rect.max.y - 20.0),
@@ -139,6 +158,25 @@ fn render_messages(painter: &Painter, state: &CanvasState, engine: &LuauEngine) 
     }
 }
 
+fn draw_selection_box(painter: &Painter, transform: &CanvasTransform, state: &CanvasState) {
+    let Some((min_x, min_y, max_x, max_y)) = state.drag.selection_box() else {
+        return;
+    };
+
+    let rect = Rect::from_two_pos(
+        transform.to_screen(min_x, max_y),
+        transform.to_screen(max_x, min_y),
+    );
+
+    painter.rect_filled(rect, 0.0, SELECT_BOX_FILL);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, SELECT_BOX_STROKE),
+        StrokeKind::Inside,
+    );
+}
+
 fn draw_link(
     painter: &Painter,
     transform: &CanvasTransform,
@@ -162,7 +200,8 @@ fn draw_node(
     transform: &CanvasTransform,
     node: &crate::graph::Node,
     selected: bool,
-    elements: &[crate::elements::Element],
+    hovered_handle: Option<Handle>,
+    engine: &LuauEngine,
     textures: &mut Textures,
 ) {
     let (min_x, min_y, max_x, max_y) = node.bounds();
@@ -171,19 +210,71 @@ fn draw_node(
         transform.to_screen(max_x, min_y),
     );
 
-    if !rect.intersects(transform.rect) {
-        return;
-    }
-
     let radius = 4.0 * transform.scale;
     let header = Rect::from_min_max(
         rect.min,
-        Pos2::new(rect.max.x, rect.min.y + crate::graph::Node::HEADER_HEIGHT as f32 * transform.scale),
+        Pos2::new(
+            rect.max.x,
+            rect.min.y + crate::graph::Node::HEADER_HEIGHT as f32 * transform.scale,
+        ),
     );
 
     painter.rect_filled(rect, radius, NODE_FILL);
 
-    widgets::draw(painter, transform, node, elements, textures);
+    widgets::draw(painter, transform, node, engine.elements(node.id), textures);
+
+    painter.rect_filled(
+        header,
+        radius,
+        if selected {
+            NODE_HEADER.linear_multiply(1.3)
+        } else {
+            NODE_HEADER
+        },
+    );
+
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(
+            if selected { 2.0 } else { 1.0 },
+            if selected { NODE_SELECTED } else { NODE_STROKE },
+        ),
+        StrokeKind::Inside,
+    );
+
+    if let Some(size) = transform::font_px(13.0, transform.scale) {
+        painter.text(
+            Pos2::new(rect.min.x + 8.0 * transform.scale, header.center().y),
+            egui::Align2::LEFT_CENTER,
+            &node.title,
+            FontId::proportional(size),
+            TEXT,
+        );
+    }
+
+    if let Some(ms) = engine.duration(node.id)
+        && let Some(size) = transform::font_px(11.0, transform.scale)
+    {
+        painter.text(
+            Pos2::new(rect.max.x - 8.0 * transform.scale, header.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{ms:.2} ms"),
+            FontId::proportional(size),
+            TEXT_DIM,
+        );
+    }
+
+    for handle in Handle::ALL {
+        draw_handle(
+            painter,
+            transform,
+            node,
+            handle,
+            hovered_handle == Some(handle),
+            selected,
+        );
+    }
 
     for kind in [PortKind::Input, PortKind::Output] {
         for index in 0..node.port_count(kind) {
@@ -196,10 +287,8 @@ fn draw_node(
 
             painter.circle_filled(center, PORT_RADIUS as f32 * transform.scale, color);
 
-            let label_font = 11.0 * transform.scale;
-
-            if label_font >= MIN_TEXT_PX
-                && let Some(label) = node.port_label(kind, index)
+            if let Some(label) = node.port_label(kind, index)
+                && let Some(size) = transform::font_px(11.0, transform.scale)
             {
                 let offset = (PORT_RADIUS + 6.0) as f32 * transform.scale;
                 let (anchor, x) = match kind {
@@ -210,37 +299,56 @@ fn draw_node(
                     Pos2::new(x, center.y),
                     anchor,
                     label,
-                    FontId::proportional(label_font),
+                    FontId::proportional(size),
                     TEXT_DIM,
                 );
             }
         }
     }
+}
+
+fn draw_handle(
+    painter: &Painter,
+    transform: &CanvasTransform,
+    node: &crate::graph::Node,
+    handle: Handle,
+    active: bool,
+    selected: bool,
+) {
+    let corner = (handle.west() || handle.east()) && (handle.north() || handle.south());
+
+    if !active && !selected && !corner {
+        return;
+    }
+
+    let reach = HANDLE_REACH / transform.scale.max(0.0001) as f64;
+    let (min_x, min_y, max_x, max_y) = node.handle_box(handle, reach);
+    let grip = Rect::from_two_pos(
+        transform.to_screen(min_x, max_y),
+        transform.to_screen(max_x, min_y),
+    );
+
+    let side = if active {
+        9.0
+    } else if corner {
+        6.0
+    } else {
+        5.0
+    };
+
+    let color = if active {
+        NODE_SELECTED
+    } else if selected {
+        NODE_HIGHLIGHT
+    } else {
+        TEXT_DIM
+    };
 
     painter.rect_filled(
-        header,
-        radius,
-        if selected { NODE_HEADER.linear_multiply(1.3) } else { NODE_HEADER },
+        Rect::from_center_size(grip.center(), egui::Vec2::splat(side)),
+        1.5,
+        color,
     );
-
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { NODE_SELECTED } else { NODE_STROKE }),
-        StrokeKind::Inside,
-    );
-
-    let title_font = 13.0 * transform.scale;
-
-    if title_font >= MIN_TEXT_PX {
-        painter.text(
-            Pos2::new(rect.min.x + 8.0 * transform.scale, header.center().y),
-            egui::Align2::LEFT_CENTER,
-            &node.title,
-            FontId::proportional(title_font),
-            TEXT,
-        );
-    }
 }
 
 fn draw_grid(painter: &Painter, transform: &CanvasTransform, step_mm: f64) {
@@ -261,6 +369,11 @@ fn draw_grid(painter: &Painter, transform: &CanvasTransform, step_mm: f64) {
     let x_end = (wmax_x / step_mm).ceil() as i64;
     let y_start = (wmin_y / step_mm).floor() as i64;
     let y_end = (wmax_y / step_mm).ceil() as i64;
+    let count = (x_end - x_start).max(0) + (y_end - y_start).max(0);
+
+    if count > 4000 {
+        return;
+    }
 
     let stroke = Stroke::new(1.0, Color32::from_rgb(40, 40, 50));
 
