@@ -405,70 +405,123 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark, run with --ignored --nocapture"]
-    fn zoom_text_cost() {
+    fn text_scales_smoothly_frame_by_frame() {
         let ctx = egui::Context::default();
-        let labels: Vec<String> = (0..120).map(|i| format!("node {i} v 12.34")).collect();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-        let middle = 120.0 * 26.0 / 2.0;
-        let frames = 60;
         let mut raster = TextRaster::new();
-        let mut worst: f64 = 0.0;
-        let mut painted = 0;
-        let began = std::time::Instant::now();
+        let mut previous = 0.0;
 
-        for frame in 0..frames {
-            let scale = 0.4 * 2f32.powf(4.0 * frame as f32 / frames as f32);
+        for step in 0..120 {
+            let zoom = 1.0 + step as f32 * 0.005;
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             };
-            let mut spent = 0.0;
+            let mut painted = 0.0;
 
             let mut output = ctx.run_pass(input, |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
+                let style = text_style(13.0, zoom).expect("readable");
                 raster.begin_frame();
-                let mark = std::time::Instant::now();
-                painted = 0;
 
-                for (i, label) in labels.iter().enumerate() {
-                    let y = (i as f32 * 26.0 - middle) * scale + 300.0;
-
-                    if y < -40.0 || y > 640.0 {
-                        continue;
-                    }
-
-                    let Some(style) = text_style(crate::canvas::theme::TITLE_SIZE, scale) else {
-                        continue;
-                    };
-
-                    painted += 1;
-                    style.paint(
+                painted = style
+                    .paint(
                         &painter,
                         &mut raster,
-                        Pos2::new(8.0, y),
+                        Pos2::ZERO,
                         Align2::LEFT_TOP,
-                        label,
+                        "output value: 12.34",
                         Color32::WHITE,
-                    );
-                }
-
-                spent = mark.elapsed().as_secs_f64() * 1000.0;
+                    )
+                    .width();
             });
             output.textures_delta.clear();
 
-            if spent > 6.0 {
-                println!("frame {frame} ({painted} texts): {spent:.1} ms");
+            if previous > 0.0 {
+                let ratio = painted / previous;
+                assert!((ratio - 1.0).abs() < 0.02, "{zoom}: {previous} {painted}");
             }
 
-            worst = worst.max(spent);
+            previous = painted;
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run with --ignored --nocapture"]
+    fn zoom_text_cost() {
+        fn sweep(scaled: bool) -> (f64, f64, usize) {
+            let ctx = egui::Context::default();
+            let labels: Vec<String> = (0..120).map(|i| format!("node {i} v 12.34")).collect();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+            let middle = 120.0 * 26.0 / 2.0;
+            let frames = 60;
+            let mut raster = TextRaster::new();
+            let mut worst: f64 = 0.0;
+            let mut painted = 0;
+            let began = std::time::Instant::now();
+
+            for frame in 0..frames {
+                let scale = 0.4 * 2f32.powf(4.0 * frame as f32 / frames as f32);
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut spent = 0.0;
+
+                let mut output = ctx.run_pass(input, |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    raster.begin_frame();
+                    let mark = std::time::Instant::now();
+                    painted = 0;
+
+                    for (i, label) in labels.iter().enumerate() {
+                        let y = (i as f32 * 26.0 - middle) * scale + 300.0;
+
+                        if y < -40.0 || y > 640.0 {
+                            continue;
+                        }
+
+                        let Some(style) = text_style(crate::canvas::theme::TITLE_SIZE, scale) else {
+                            continue;
+                        };
+
+                        painted += 1;
+
+                        if scaled {
+                            style.paint(
+                                &painter,
+                                &mut raster,
+                                Pos2::new(8.0, y),
+                                Align2::LEFT_TOP,
+                                label,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.text(
+                                Pos2::new(8.0, y),
+                                Align2::LEFT_TOP,
+                                label,
+                                FontId::proportional(style.pixels),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+
+                    spent = mark.elapsed().as_secs_f64() * 1000.0;
+                });
+                output.textures_delta.clear();
+
+                worst = worst.max(spent);
+            }
+
+            (began.elapsed().as_secs_f64() * 1000.0 / frames as f64, worst, painted)
         }
 
-        let total = began.elapsed().as_secs_f64() * 1000.0;
+        let (raw, raw_worst, _) = sweep(false);
+        let (scaled, scaled_worst, painted) = sweep(true);
 
         println!(
-            "zoom_text_cost: {frames} frames, {total:.1} ms total, {:.2} ms avg, {worst:.2} ms worst",
-            total / frames as f64
+            "zoom_text_cost: 120 labels spread over 4 octaves, {painted} on screen at the end: exact size every frame {raw:.2} ms avg / {raw_worst:.2} ms worst, raster + mesh scale {scaled:.2} ms avg / {scaled_worst:.2} ms worst"
         );
     }
 

@@ -1,5 +1,6 @@
 mod api;
 pub mod bytes;
+mod decode;
 mod graph;
 mod io;
 mod script;

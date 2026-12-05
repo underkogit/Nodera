@@ -50,8 +50,7 @@ pub struct NoderaApp {
 
 impl NoderaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx
-            .tessellation_options_mut(|options| options.round_text_to_pixels = false);
+        ui::fonts::install(&cc.egui_ctx);
 
         Self {
             canvas: CVanvas::new(),

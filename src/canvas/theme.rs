@@ -27,6 +27,7 @@ pub const TEXT: Color32 = Color32::from_rgb(215, 215, 220);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
 pub const BODY_FILL: Color32 = Color32::from_rgb(26, 26, 30);
 pub const TRACK: Color32 = Color32::from_rgb(48, 48, 56);
+pub const TRACK_HOVER: Color32 = Color32::from_rgb(62, 62, 72);
 pub const BAR: Color32 = Color32::from_rgb(120, 170, 255);
 
 pub const TITLE_SIZE: f64 = 13.0;

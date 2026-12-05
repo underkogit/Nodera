@@ -66,6 +66,11 @@ pub enum Element {
         value: String,
         mode: FileMode,
     },
+    Select {
+        key: String,
+        value: String,
+        options: Vec<String>,
+    },
     Unknown {
         kind: String,
     },
@@ -81,9 +86,10 @@ impl Element {
             Self::Image { height, .. } => *height,
             Self::Row { children } => children.iter().map(Self::height).fold(0.0, f64::max),
             Self::Column { children } => stack_height(children),
-            Self::TextInput { .. } | Self::NumberInput { .. } | Self::FileInput { .. } => {
-                INPUT_HEIGHT
-            }
+            Self::TextInput { .. }
+            | Self::NumberInput { .. }
+            | Self::FileInput { .. }
+            | Self::Select { .. } => INPUT_HEIGHT,
             Self::Unknown { .. } => UNKNOWN_HEIGHT,
         }
     }
@@ -179,6 +185,11 @@ fn from_table(table: &Table) -> Element {
                 _ => FileMode::Open,
             },
         },
+        "select" => Element::Select {
+            key: string(table, "key").unwrap_or_default(),
+            value: text_of(table, "value"),
+            options: options(table),
+        },
         other => Element::Unknown {
             kind: other.to_owned(),
         },
@@ -205,6 +216,27 @@ pub fn bytes_of(value: &LuaValue) -> Option<Arc<Vec<u8>>> {
             .ok()
             .map(|bytes| Arc::clone(&bytes.0)),
         _ => None,
+    }
+}
+
+fn options(table: &Table) -> Vec<String> {
+    let Some(value) = table.get::<Option<LuaValue>>("options").ok().flatten() else {
+        return Vec::new();
+    };
+
+    match value {
+        LuaValue::Table(table) => table
+            .sequence_values::<LuaValue>()
+            .filter_map(Result::ok)
+            .map(|value| lua_text(&value))
+            .collect(),
+        LuaValue::String(text) => text
+            .to_string_lossy()
+            .split(',')
+            .map(|item| item.trim().to_owned())
+            .filter(|item| !item.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -453,6 +485,32 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_select_keeps_its_options_and_choice() {
+        let elements = list(
+            r#"{ { type = "select", key = "format", value = "UTF-8", options = { "UTF-8", "CP866" } },
+                 { type = "select", key = "mode", options = "open, save" } }"#,
+        );
+
+        assert_eq!(
+            elements[0],
+            Element::Select {
+                key: "format".to_owned(),
+                value: "UTF-8".to_owned(),
+                options: vec!["UTF-8".to_owned(), "CP866".to_owned()],
+            }
+        );
+        assert_eq!(
+            elements[1],
+            Element::Select {
+                key: "mode".to_owned(),
+                value: String::new(),
+                options: vec!["open".to_owned(), "save".to_owned()],
+            }
+        );
+        assert_eq!(elements[0].height(), INPUT_HEIGHT);
     }
 
     #[test]

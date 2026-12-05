@@ -12,7 +12,7 @@ pub use state::Run;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, FontId, Rect, Sense};
+use egui::{Align2, FontId, Popup, PopupCloseBehavior, Rect, Sense};
 use rust_i18n::t;
 
 use state::CanvasState;
@@ -31,11 +31,14 @@ const BROWSE_MIN: f32 = 9.0;
 const BROWSE_MAX: f32 = 42.0;
 const RUN_SLICE: Duration = Duration::from_millis(12);
 
+#[derive(Clone)]
 pub struct Field {
     pub node: NodeId,
     pub key: String,
     pub rect: Rect,
     pub mode: Option<FileMode>,
+    pub default: String,
+    pub options: Vec<String>,
 }
 
 pub struct CVanvas {
@@ -148,35 +151,35 @@ impl CVanvas {
 
         for node in &self.graph.nodes {
             for item in widgets::layout(node, self.engine.elements(node.id), transform) {
-                let mode = match item.element {
-                    crate::elements::Element::TextInput { key, .. }
-                    | crate::elements::Element::NumberInput { key, .. } => {
-                        if key.is_empty() {
-                            continue;
-                        }
-                        None
+                let (key, default, options, mode) = match item.element {
+                    crate::elements::Element::TextInput { key, value } => {
+                        (key, value, Vec::new(), None)
                     }
-                    crate::elements::Element::FileInput { key, mode, .. } => {
-                        if key.is_empty() {
-                            continue;
-                        }
-                        Some(*mode)
+                    crate::elements::Element::NumberInput { key, value } => {
+                        (key, value, Vec::new(), None)
                     }
+                    crate::elements::Element::FileInput { key, value, mode } => {
+                        (key, value, Vec::new(), Some(*mode))
+                    }
+                    crate::elements::Element::Select {
+                        key,
+                        value,
+                        options,
+                    } => (key, value, options.clone(), None),
                     _ => continue,
                 };
 
-                let key = match item.element {
-                    crate::elements::Element::TextInput { key, .. }
-                    | crate::elements::Element::NumberInput { key, .. }
-                    | crate::elements::Element::FileInput { key, .. } => key.clone(),
-                    _ => continue,
-                };
+                if key.is_empty() {
+                    continue;
+                }
 
                 placed.push(Field {
                     node: node.id,
-                    key,
+                    key: key.clone(),
                     rect: item.rect,
                     mode,
+                    default: default.clone(),
+                    options,
                 });
             }
         }
@@ -185,80 +188,158 @@ impl CVanvas {
     }
 
     fn render_fields(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform, fields: &[Field]) {
-        let scale = transform.scale;
         let clip = ui.clip_rect();
-        let edits: Vec<(NodeId, String, Rect, Option<FileMode>)> = fields
+        let edits: Vec<Field> = fields
             .iter()
             .filter(|field| field.rect.intersects(clip))
-            .map(|field| (field.node, field.key.clone(), field.rect, field.mode))
+            .cloned()
             .collect();
 
+        for field in edits {
+            if !field.options.is_empty() {
+                self.select_field(ui, transform, &field);
+                continue;
+            }
+
+            self.input_field(ui, transform, &field);
+        }
+    }
+
+    fn select_field(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform, field: &Field) {
+        let stored = self
+            .engine
+            .field(field.node, &field.key)
+            .filter(|text| !text.is_empty());
+        let mut current = stored.unwrap_or(&field.default).to_owned();
+
+        if !field.options.iter().any(|option| option == &current) {
+            current = field.options[0].clone();
+        }
+
+        let rect = field.rect;
+        let response = ui.allocate_rect(rect, Sense::click());
+        let painter = ui.painter_at(rect);
+        let radius = theme::ELEMENT_RADIUS * transform.scale;
+        let fill = if response.hovered() {
+            theme::TRACK_HOVER
+        } else {
+            theme::TRACK
+        };
+        painter.rect_filled(rect, radius, fill);
+
+        let inset = transform.length(theme::FIELD_INSET);
+
+        if let Some(style) = transform::text_style(theme::FIELD_SIZE, transform.scale) {
+            style.paint(
+                &painter,
+                &mut self.text_raster,
+                egui::pos2(rect.min.x + inset, rect.center().y),
+                Align2::LEFT_CENTER,
+                &current,
+                theme::TEXT,
+            );
+        }
+
+        let center = egui::pos2(rect.max.x - inset - transform.length(4.0), rect.center().y);
+        let half = transform.length(3.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - half, center.y - half * 0.5),
+                egui::pos2(center.x + half, center.y - half * 0.5),
+                egui::pos2(center.x, center.y + half * 0.5),
+            ],
+            theme::TEXT_DIM,
+            egui::Stroke::NONE,
+        ));
+
+        let mut chosen = None;
+        Popup::menu(&response)
+            .close_behavior(PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                ui.set_min_width(rect.width().max(140.0));
+
+                for option in &field.options {
+                    if ui.selectable_label(option == &current, option).clicked() {
+                        chosen = Some(option.clone());
+                    }
+                }
+            });
+
+        if let Some(option) = chosen {
+            self.engine.set_field(field.node, &field.key, option);
+        }
+    }
+
+    fn input_field(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform, field: &Field) {
+        let scale = transform.scale;
         let font = transform::text_style(theme::FIELD_SIZE, scale)
             .map_or_else(|| FontId::proportional(transform::MIN_READABLE_PX), |style| {
                 FontId::proportional(style.pixels)
             });
         let inset = transform.length(theme::FIELD_INSET);
         let button = transform.length(crate::elements::FILE_BUTTON_WIDTH).clamp(BROWSE_MIN, BROWSE_MAX);
+        let rect = field.rect;
+        let mut text = self
+            .engine
+            .field(field.node, &field.key)
+            .unwrap_or("")
+            .to_owned();
+        let inner = rect.shrink(inset);
+        let browse = field.mode.is_some() && inner.width() > BROWSE_MAX;
+        let edit_rect = if browse {
+            Rect::from_min_max(inner.min, egui::pos2(inner.max.x - button - inset, inner.max.y))
+        } else {
+            inner
+        };
 
-        for (node, key, rect, mode) in edits {
-            let mut text = self.engine.field(node, &key).unwrap_or("").to_owned();
-            let inner = rect.shrink(inset);
-            let browse = mode.is_some() && inner.width() > BROWSE_MAX;
-            let edit_rect = if browse {
-                Rect::from_min_max(inner.min, egui::pos2(inner.max.x - button - inset, inner.max.y))
-            } else {
-                inner
-            };
+        let response = ui.put(
+            edit_rect,
+            egui::TextEdit::singleline(&mut text)
+                .frame(egui::Frame::NONE)
+                .font(font.clone())
+                .text_color(theme::TEXT)
+                .align(Align2::LEFT_CENTER),
+        );
 
-            let response = ui.put(
-                edit_rect,
-                egui::TextEdit::singleline(&mut text)
-                    .frame(egui::Frame::NONE)
-                    .font(font.clone())
-                    .text_color(theme::TEXT)
-                    .align(Align2::LEFT_CENTER),
+        if response.changed() {
+            self.engine.set_field(field.node, &field.key, text);
+        }
+
+        if !browse {
+            return;
+        }
+
+        let rect = Rect::from_min_max(
+            egui::pos2(inner.max.x - button, inner.min.y),
+            egui::pos2(inner.max.x, inner.max.y),
+        );
+        let response = ui.allocate_rect(rect, Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, theme::ELEMENT_RADIUS * scale, theme::TRACK);
+
+        if let Some(style) = transform::text_style(theme::LABEL_SIZE, scale) {
+            style.paint(
+                &painter,
+                &mut self.text_raster,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "…",
+                theme::TEXT,
             );
+        }
 
-            if response.changed() {
-                self.engine.set_field(node, &key, text);
-            }
+        if !response.clicked() {
+            return;
+        }
 
-            if !browse {
-                continue;
-            }
+        let picked = match field.mode {
+            Some(FileMode::Save) => dialog::pick_target(),
+            _ => dialog::pick_source(),
+        };
 
-            let rect = Rect::from_min_max(
-                egui::pos2(inner.max.x - button, inner.min.y),
-                egui::pos2(inner.max.x, inner.max.y),
-            );
-            let response = ui.allocate_rect(rect, Sense::click());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, theme::ELEMENT_RADIUS * scale, theme::TRACK);
-
-            if let Some(style) = transform::text_style(theme::LABEL_SIZE, scale) {
-                style.paint(
-                    &painter,
-                    &mut self.text_raster,
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "…",
-                    theme::TEXT,
-                );
-            }
-
-            if !response.clicked() {
-                continue;
-            }
-
-            let picked = match mode {
-                Some(FileMode::Save) => dialog::pick_target(),
-                _ => dialog::pick_source(),
-            };
-
-            if let Some(path) = picked {
-                self.engine
-                    .set_field(node, &key, path.to_string_lossy().into_owned());
-            }
+        if let Some(path) = picked {
+            self.engine
+                .set_field(field.node, &field.key, path.to_string_lossy().into_owned());
         }
     }
 
@@ -865,6 +946,250 @@ mod tests {
         assert_eq!(image_size(&mut canvas, &ctx, &data), Some([128, 128]));
     }
 
+    #[test]
+    fn numbers_grow_a_row_while_the_last_one_is_filled() {
+        let mut canvas = CVanvas::new();
+        let kind = canvas.registry.id_of("Numbers").expect("Numbers script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("numbers node");
+
+        canvas.engine.set_field(node, "value1", "7");
+        canvas.engine.refresh_ui(&canvas.graph, &canvas.registry, true);
+
+        let keys: Vec<&str> = canvas
+            .engine
+            .elements(node)
+            .iter()
+            .filter_map(|element| match element {
+                Element::NumberInput { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(keys, vec!["value1", "value2"]);
+    }
+
+    #[test]
+    fn numbers_report_their_values_and_skip_the_empty_rows() {
+        let mut canvas = CVanvas::new();
+        let kind = canvas.registry.id_of("Numbers").expect("Numbers script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("numbers node");
+
+        canvas.play();
+
+        let empty = canvas.engine.lines(node);
+        assert_eq!(empty[0].1, Value::Text(String::new()));
+        assert_eq!(empty[1].1, Value::Number(0.0));
+        assert_eq!(empty[2].1, Value::Nil);
+        assert_eq!(empty[3].1, Value::Bool(false));
+
+        canvas.engine.set_field(node, "value1", "7");
+        canvas.engine.set_field(node, "value2", "oops");
+        canvas.engine.set_field(node, "value3", "3.5");
+        canvas.play();
+
+        let lines = canvas.engine.lines(node);
+        assert_eq!(lines[0].1, Value::Text("7, 3.5".to_owned()));
+        assert_eq!(lines[1].1, Value::Number(2.0));
+        assert_eq!(lines[3].1, Value::Bool(false));
+
+        match &lines[2].1 {
+            Value::Bytes(data) => assert_eq!(data.as_slice(), &[7, 3]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_byte_range_slices_the_incoming_bytes() {
+        let mut canvas = CVanvas::new();
+        let reader_kind = canvas.registry.id_of("Read Bytes").expect("Read Bytes script");
+        let range_kind = canvas.registry.id_of("Byte Range").expect("Byte Range script");
+        let reader = canvas
+            .registry
+            .instantiate(&mut canvas.graph, reader_kind, (0.0, 0.0))
+            .expect("read bytes node");
+        let range = canvas
+            .registry
+            .instantiate(&mut canvas.graph, range_kind, (300.0, 0.0))
+            .expect("byte range node");
+
+        canvas.graph.link(reader, 0, range, 0);
+        canvas.engine.set_field(reader, "path", "nodes/assets/logo.png");
+        canvas.engine.set_field(range, "offset", "0");
+        canvas.engine.set_field(range, "length", "8");
+        canvas.play();
+
+        let lines = canvas.engine.lines(range);
+        assert_eq!(lines[1].1, Value::Number(8.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        match &lines[0].1 {
+            Value::Bytes(data) => assert_eq!(data.as_slice(), b"\x89PNG\r\n\x1a\n"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytes_to_text_decodes_with_the_chosen_format() {
+        let mut canvas = CVanvas::new();
+        let reader_kind = canvas.registry.id_of("Read Bytes").expect("Read Bytes script");
+        let decoder_kind = canvas
+            .registry
+            .id_of("Bytes to Text")
+            .expect("Bytes to Text script");
+        let reader = canvas
+            .registry
+            .instantiate(&mut canvas.graph, reader_kind, (0.0, 0.0))
+            .expect("read bytes node");
+        let decoder = canvas
+            .registry
+            .instantiate(&mut canvas.graph, decoder_kind, (300.0, 0.0))
+            .expect("bytes to text node");
+
+        canvas.graph.link(reader, 0, decoder, 0);
+        canvas.engine.set_field(reader, "path", "nodes/assets/logo.png");
+        canvas.engine.set_field(decoder, "format", "Latin-1");
+        canvas.play();
+
+        let lines = canvas.engine.lines(decoder);
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        match &lines[0].1 {
+            Value::Text(text) => assert!(text.starts_with("\u{89}PNG\r\n\u{1a}\n"), "{text:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_select_field_carries_its_options() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let kind = canvas
+            .registry
+            .id_of("Bytes to Text")
+            .expect("Bytes to Text script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("bytes to text node");
+
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform = CanvasTransform::new(screen(), 1.0, egui::Vec2::ZERO);
+        let field = canvas
+            .field_placements(&transform)
+            .into_iter()
+            .find(|field| field.key == "format")
+            .expect("format field");
+
+        assert_eq!(field.node, node);
+        assert_eq!(field.default, "Auto (BOM)");
+        assert!(field.options.iter().any(|option| option == "UTF-8"));
+        assert_eq!(field.mode, None);
+    }
+
+    #[test]
+    fn clicking_a_select_opens_the_option_list() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let kind = canvas
+            .registry
+            .id_of("Bytes to Text")
+            .expect("Bytes to Text script");
+        canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("bytes to text node");
+
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform = CanvasTransform::new(screen(), 1.0, egui::Vec2::ZERO);
+        let point = canvas
+            .field_placements(&transform)
+            .into_iter()
+            .find(|field| field.key == "format")
+            .expect("format field")
+            .rect
+            .center();
+
+        frame(&mut canvas, &ctx, vec![egui::Event::PointerMoved(point)]);
+        frame(
+            &mut canvas,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(point),
+                button(point, egui::PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut canvas,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(point),
+                button(point, egui::PointerButton::Primary, false),
+            ],
+        );
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            labels.iter().any(|label| label == "CP866"),
+            "{labels:?}"
+        );
+
+        let option = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "CP866" => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("option row");
+
+        let node = canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.title == "Bytes to Text")
+            .expect("bytes to text node")
+            .id;
+
+        frame(&mut canvas, &ctx, vec![egui::Event::PointerMoved(option)]);
+        frame(
+            &mut canvas,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(option),
+                button(option, egui::PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut canvas,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(option),
+                button(option, egui::PointerButton::Primary, false),
+            ],
+        );
+
+        assert_eq!(canvas.engine.field(node, "format"), Some("CP866"));
+    }
+
     fn image_size(canvas: &mut CVanvas, ctx: &egui::Context, data: &[u8]) -> Option<[usize; 2]> {
         for _ in 0..400 {
             canvas.textures.poll(ctx);
@@ -964,7 +1289,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
 
-        let kind = canvas.registry.id_of("Number Input").expect("Number Input");
+        let kind = canvas.registry.id_of("Numbers").expect("Numbers");
         let id = canvas
             .registry
             .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
@@ -993,7 +1318,7 @@ mod tests {
         );
         frame(&mut canvas, &ctx, vec![egui::Event::Text("42".to_owned())]);
 
-        assert_eq!(canvas.engine.field(id, "value"), Some("42"));
+        assert_eq!(canvas.engine.field(id, "value1"), Some("42"));
     }
 
     #[test]
@@ -1379,7 +1704,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
 
-        for (column, name) in ["Preview", "Text Input", "Number Input", "Output", "Add"]
+        for (column, name) in ["Preview", "Text Input", "Numbers", "Output", "Add"]
             .iter()
             .enumerate()
         {
@@ -1406,11 +1731,6 @@ mod tests {
             let mut output = frame(&mut canvas, &ctx, Vec::new());
             let _ = ctx.tessellate(std::mem::take(&mut output.shapes), 1.0);
             let spent = mark.elapsed().as_secs_f64() * 1000.0;
-
-            if spent > 12.0 {
-                println!("frame {step} (zoom {:.2}): {spent:.1} ms", canvas.state.zoom);
-            }
-
             worst = worst.max(spent);
         }
 

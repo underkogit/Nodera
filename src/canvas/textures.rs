@@ -17,10 +17,18 @@ struct Entry {
     stamp: Option<SystemTime>,
 }
 
+struct BytesMemo {
+    len: usize,
+    head: u64,
+    tail: u64,
+    key: String,
+}
+
 pub struct Textures {
     root: PathBuf,
     entries: HashMap<String, Entry>,
     pending: HashSet<String>,
+    bytes: HashMap<usize, BytesMemo>,
     sender: Sender<Decoded>,
     receiver: Receiver<Decoded>,
 }
@@ -33,6 +41,7 @@ impl Textures {
             root: root.into(),
             entries: HashMap::new(),
             pending: HashSet::new(),
+            bytes: HashMap::new(),
             sender,
             receiver,
         }
@@ -62,6 +71,7 @@ impl Textures {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.pending.clear();
+        self.bytes.clear();
 
         while self.receiver.try_recv().is_ok() {}
     }
@@ -108,7 +118,7 @@ impl Textures {
     }
 
     pub fn get_bytes(&mut self, data: &[u8]) -> Option<(TextureHandle, [usize; 2])> {
-        let key = bytes_key(data);
+        let key = self.bytes_memo(data);
 
         if let Some(entry) = self.entries.get(&key) {
             return entry.handle.clone().map(|handle| (handle, entry.size));
@@ -125,6 +135,39 @@ impl Textures {
         }
 
         None
+    }
+
+    fn bytes_memo(&mut self, data: &[u8]) -> String {
+        let len = data.len();
+        let start = sample(data, 0, (len / 1024).max(1));
+        let end = sample(data, len.saturating_sub(8), 1);
+        let slot = data.as_ptr() as usize;
+
+        if let Some(memo) = self.bytes.get(&slot)
+            && memo.len == len
+            && memo.head == start
+            && memo.tail == end
+        {
+            return memo.key.clone();
+        }
+
+        let key = bytes_key(data);
+
+        if self.bytes.len() > 64 {
+            self.bytes.clear();
+        }
+
+        self.bytes.insert(
+            slot,
+            BytesMemo {
+                len,
+                head: start,
+                tail: end,
+                key: key.clone(),
+            },
+        );
+
+        key
     }
 
     fn resolve(&self, source: &str) -> Option<PathBuf> {
@@ -151,6 +194,19 @@ fn bytes_key(data: &[u8]) -> String {
     }
 
     format!("bytes:{hash:016x}:{}", data.len())
+}
+
+fn sample(data: &[u8], start: usize, stride: usize) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = start;
+
+    while index < data.len() {
+        hash ^= data[index] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        index += stride;
+    }
+
+    hash
 }
 
 fn decode(path: &Path) -> (Option<ColorImage>, [usize; 2]) {
@@ -275,6 +331,57 @@ mod tests {
         }
 
         panic!("texture");
+    }
+
+    #[test]
+    fn the_bytes_key_is_memoized_per_buffer() {
+        let mut textures = Textures::new(".build/textures-bytes");
+        let data = vec![3u8; 4096];
+
+        assert_eq!(textures.bytes_memo(&data), textures.bytes_memo(&data));
+    }
+
+    #[test]
+    fn a_changed_buffer_gets_a_new_key() {
+        let mut textures = Textures::new(".build/textures-bytes");
+        let mut data = vec![7u8; 4096];
+        let before = textures.bytes_memo(&data);
+
+        data[0] = 9;
+        let after = textures.bytes_memo(&data);
+
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn a_closed_project_forgets_the_bytes_keys() {
+        let mut textures = Textures::new(".build/textures-bytes");
+        let data = vec![5u8; 512];
+        let key = textures.bytes_memo(&data);
+
+        textures.clear();
+
+        assert!(textures.bytes.is_empty(), "{key}");
+    }
+
+    #[test]
+    #[ignore = "benchmark, run with --ignored --nocapture"]
+    fn bytes_memo_cost() {
+        let mut textures = Textures::new(".build/textures-bytes");
+        let data = vec![42u8; 1_228_800];
+        let mark = std::time::Instant::now();
+        textures.bytes_memo(&data);
+        let first = mark.elapsed().as_secs_f64() * 1000.0;
+        let mark = std::time::Instant::now();
+
+        for _ in 0..60 {
+            textures.bytes_memo(&data);
+        }
+
+        println!(
+            "bytes_memo_cost: first {first:.2} ms, 60 repeats {:.2} ms",
+            mark.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     #[test]

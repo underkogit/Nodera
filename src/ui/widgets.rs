@@ -3,13 +3,13 @@ use egui::{
     WidgetText,
 };
 
-const BUTTON_SIZE: Vec2 = Vec2::new(40.0, 25.0);
+const BUTTON_SIZE: Vec2 = Vec2::new(64.0, 28.0);
 const MENU_WIDTH: f32 = 240.0;
-const MENU_ROW: f32 = 22.0;
+const MENU_ROW: f32 = 26.0;
 const MARKER_WIDTH: f32 = 14.0;
 const CHECK: &str = "✓";
 const CORNER_RADIUS: u8 = 3;
-const TEXT_SIZE: f32 = 12.0;
+const TEXT_SIZE: f32 = 16.0;
 const BUTTON_BG: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
 const BUTTON_BG_HOVER: Color32 = Color32::from_rgb(0x28, 0x2b, 0x31);
 const BUTTON_BG_PRESSED: Color32 = Color32::from_rgb(0x15, 0x16, 0x19);

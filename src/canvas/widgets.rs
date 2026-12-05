@@ -171,7 +171,10 @@ fn draw_element(
         Element::Image { source, width, .. } => {
             draw_image(painter, transform, source, *width, rect, textures, raster);
         }
-        Element::TextInput { .. } | Element::NumberInput { .. } | Element::FileInput { .. } => {
+        Element::TextInput { .. }
+        | Element::NumberInput { .. }
+        | Element::FileInput { .. }
+        | Element::Select { .. } => {
             painter.rect_filled(
                 rect,
                 theme::ELEMENT_RADIUS * transform.scale,
