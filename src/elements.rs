@@ -6,6 +6,7 @@ pub const DEFAULT_TEXT_SIZE: f64 = 13.0;
 pub const DEFAULT_IMAGE_HEIGHT: f64 = 48.0;
 pub const DEFAULT_SPACER: f64 = 8.0;
 pub const BAR_HEIGHT: f64 = 10.0;
+pub const INPUT_HEIGHT: f64 = 20.0;
 pub const UNKNOWN_HEIGHT: f64 = 16.0;
 
 const LINE_SPACING: f64 = 1.35;
@@ -35,6 +36,14 @@ pub enum Element {
     Column {
         children: Vec<Element>,
     },
+    TextInput {
+        key: String,
+        value: String,
+    },
+    NumberInput {
+        key: String,
+        value: String,
+    },
     Unknown {
         kind: String,
     },
@@ -50,6 +59,7 @@ impl Element {
             Self::Image { height, .. } => *height,
             Self::Row { children } => children.iter().map(Self::height).fold(0.0, f64::max),
             Self::Column { children } => stack_height(children),
+            Self::TextInput { .. } | Self::NumberInput { .. } => INPUT_HEIGHT,
             Self::Unknown { .. } => UNKNOWN_HEIGHT,
         }
     }
@@ -129,6 +139,14 @@ fn from_table(table: &Table) -> Element {
         "column" => Element::Column {
             children: children(table),
         },
+        "text_input" => Element::TextInput {
+            key: string(table, "key").unwrap_or_default(),
+            value: text_of(table, "value"),
+        },
+        "number_input" => Element::NumberInput {
+            key: string(table, "key").unwrap_or_default(),
+            value: text_of(table, "value"),
+        },
         other => Element::Unknown {
             kind: other.to_owned(),
         },
@@ -158,6 +176,15 @@ fn number(table: &Table, key: &str) -> Option<f64> {
 
 fn string(table: &Table, key: &str) -> Option<String> {
     table.get::<Option<String>>(key).ok().flatten()
+}
+
+fn text_of(table: &Table, key: &str) -> String {
+    table
+        .get::<Option<LuaValue>>(key)
+        .ok()
+        .flatten()
+        .map(|value| lua_text(&value))
+        .unwrap_or_default()
 }
 
 fn lua_text(value: &LuaValue) -> String {
@@ -296,6 +323,31 @@ mod tests {
                 width: Some(32.0),
             }]
         );
+    }
+
+    #[test]
+    fn input_elements_keep_their_key_and_value() {
+        let elements = list(
+            r##"{ { type = "text_input", key = "path", value = "a/b.txt" },
+                  { type = "number_input", key = "n", value = 12 } }"##,
+        );
+
+        assert_eq!(
+            elements[0],
+            Element::TextInput {
+                key: "path".to_owned(),
+                value: "a/b.txt".to_owned()
+            }
+        );
+        assert_eq!(
+            elements[1],
+            Element::NumberInput {
+                key: "n".to_owned(),
+                value: "12".to_owned()
+            }
+        );
+        assert_eq!(elements[0].height(), INPUT_HEIGHT);
+        assert_eq!(elements[1].height(), INPUT_HEIGHT);
     }
 
     #[test]

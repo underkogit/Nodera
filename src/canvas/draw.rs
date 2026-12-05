@@ -182,30 +182,6 @@ fn draw_node(
     );
 
     painter.rect_filled(rect, radius, NODE_FILL);
-    painter.rect_filled(
-        header,
-        radius,
-        if selected { NODE_HEADER.linear_multiply(1.3) } else { NODE_HEADER },
-    );
-
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { NODE_SELECTED } else { NODE_STROKE }),
-        StrokeKind::Inside,
-    );
-
-    let title_font = 13.0 * transform.scale;
-
-    if title_font >= MIN_TEXT_PX {
-        painter.text(
-            Pos2::new(rect.min.x + 8.0 * transform.scale, header.center().y),
-            egui::Align2::LEFT_CENTER,
-            &node.title,
-            FontId::proportional(title_font),
-            TEXT,
-        );
-    }
 
     widgets::draw(painter, transform, node, elements, textures);
 
@@ -241,6 +217,30 @@ fn draw_node(
         }
     }
 
+    painter.rect_filled(
+        header,
+        radius,
+        if selected { NODE_HEADER.linear_multiply(1.3) } else { NODE_HEADER },
+    );
+
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { NODE_SELECTED } else { NODE_STROKE }),
+        StrokeKind::Inside,
+    );
+
+    let title_font = 13.0 * transform.scale;
+
+    if title_font >= MIN_TEXT_PX {
+        painter.text(
+            Pos2::new(rect.min.x + 8.0 * transform.scale, header.center().y),
+            egui::Align2::LEFT_CENTER,
+            &node.title,
+            FontId::proportional(title_font),
+            TEXT,
+        );
+    }
 }
 
 fn draw_grid(painter: &Painter, transform: &CanvasTransform, step_mm: f64) {

@@ -21,14 +21,14 @@ return {
         return {
             { type = "text", value = label(tonumber(inputs.value)) },
             { type = "bar", value = clamp01(value) },
-            { type = "separator" },
-            { type = "row", children = {
-                { type = "image", source = "assets/logo.png", height = 56 },
-                { type = "column", children = {
-                    { type = "text", value = "image", size = 11, color = "#969aa4" },
-                    { type = "text", value = "element", size = 11, color = "#969aa4" },
-                } },
-            } },
+            -- { type = "separator" },
+            -- { type = "row", children = {
+            --     { type = "image", source = "assets/logo.png", height = 56 },
+            --     { type = "column", children = {
+            --         { type = "text", value = "image", size = 11, color = "#969aa4" },
+            --         { type = "text", value = "element", size = 11, color = "#969aa4" },
+            --     } },
+            -- } },
         }
     end,
 }

@@ -67,12 +67,13 @@ impl Node {
     }
 
     pub fn port_position(&self, kind: PortKind, index: usize) -> (f64, f64) {
-        let (min_x, _, max_x, max_y) = self.bounds();
+        let (min_x, min_y, max_x, _) = self.bounds();
         let x = match kind {
             PortKind::Input => min_x,
             PortKind::Output => max_x,
         };
-        let y = max_y - Self::HEADER_HEIGHT - index as f64 * Self::PORT_ROW - Self::PORT_ROW / 2.0;
+        let slot = self.rows().saturating_sub(index + 1) as f64;
+        let y = min_y + Self::FOOTER + slot * Self::PORT_ROW + Self::PORT_ROW / 2.0;
         (x, y)
     }
 }
@@ -130,6 +131,29 @@ impl Graph {
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|node| node.id == id)
+    }
+
+    pub fn restore_node(
+        &mut self,
+        id: NodeId,
+        kind: KindId,
+        title: impl Into<String>,
+        position: (f64, f64),
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> NodeId {
+        self.next_id = self.next_id.max(id.0 + 1);
+        self.nodes.push(Node {
+            id,
+            kind,
+            title: title.into(),
+            position,
+            inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
+            outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            body: 0.0,
+        });
+
+        id
     }
 
     pub fn bring_to_front(&mut self, id: NodeId) {
@@ -310,6 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn restored_nodes_keep_their_ids_and_new_ones_avoid_them() {
+        let mut graph = Graph::new();
+        let restored = graph.restore_node(
+            NodeId(7),
+            KindId::default(),
+            "Saved",
+            (10.0, 20.0),
+            &["a"],
+            &["b"],
+        );
+        let fresh = add(&mut graph, "Fresh", (0.0, 0.0), &[], &[]);
+
+        assert_eq!(restored, NodeId(7));
+        assert_eq!(fresh, NodeId(8));
+        assert_eq!(graph.node(restored).unwrap().position, (10.0, 20.0));
+        assert_eq!(graph.node(restored).unwrap().inputs, vec!["a".to_owned()]);
+    }
+
+    #[test]
     fn an_output_connects_to_an_input() {
         let (mut graph, a, b) = two_nodes();
 
@@ -424,15 +467,54 @@ mod tests {
     }
 
     #[test]
-    fn a_port_sits_below_the_header() {
+    fn a_port_sits_in_the_port_band_under_the_body() {
         let mut graph = Graph::new();
         let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
         let node = graph.node(node).unwrap();
-        let header_bottom = node.bounds().3 - Node::HEADER_HEIGHT;
+
+        let band_low = node.bounds().1 + Node::FOOTER;
+        let band_high = band_low + node.rows() as f64 * Node::PORT_ROW;
+        let header_low = node.bounds().3 - Node::HEADER_HEIGHT;
 
         for kind in [PortKind::Input, PortKind::Output] {
             for index in 0..node.port_count(kind) {
-                assert!(node.port_position(kind, index).1 < header_bottom);
+                let y = node.port_position(kind, index).1;
+                assert!(y > band_low && y < band_high, "{kind:?} {index}: {y}");
+                assert!(y < header_low, "{kind:?} {index}: {y} >= {header_low}");
+            }
+        }
+
+        assert!(
+            node.port_position(PortKind::Input, 0).1
+                > node.port_position(PortKind::Input, 1).1
+        );
+        assert_eq!(
+            node.port_position(PortKind::Input, 0).1,
+            band_high - Node::PORT_ROW / 2.0
+        );
+        assert_eq!(
+            node.port_position(PortKind::Input, 1).1,
+            band_low + Node::PORT_ROW / 2.0
+        );
+    }
+
+    #[test]
+    fn the_body_of_a_node_starts_where_the_ports_end() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
+        let node = graph.node_mut(node).unwrap();
+        node.body = 40.0;
+
+        let band_low = node.bounds().1 + Node::FOOTER;
+        let band_high = band_low + node.rows() as f64 * Node::PORT_ROW;
+        let header_low = node.bounds().3 - Node::HEADER_HEIGHT;
+
+        assert_eq!(header_low - band_high, 40.0);
+
+        for kind in [PortKind::Input, PortKind::Output] {
+            for index in 0..node.port_count(kind) {
+                let y = node.port_position(kind, index).1;
+                assert!(y > band_low && y < band_high && y < header_low);
             }
         }
     }

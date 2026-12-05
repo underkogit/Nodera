@@ -1,11 +1,13 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState};
+use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState, Variadic};
 
 use crate::elements::{self, Element};
 use crate::graph::{Graph, NodeId};
@@ -16,6 +18,8 @@ pub const EVAL_INTERVAL: Duration = Duration::from_millis(100);
 pub const MESSAGE_TTL: Duration = Duration::from_secs(10);
 const SCRIPT_BUDGET_MS: u64 = 50;
 const MAX_MESSAGES: usize = 4;
+const MAX_LOGS: usize = 500;
+const MAX_READ: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -75,6 +79,11 @@ struct Message {
     error: bool,
 }
 
+struct Log {
+    text: String,
+    error: bool,
+}
+
 pub struct LuauEngine {
     lua: Lua,
     root: PathBuf,
@@ -84,7 +93,9 @@ pub struct LuauEngine {
     outputs: HashMap<NodeId, Vec<Value>>,
     lines: HashMap<NodeId, Vec<(String, Value)>>,
     elements: HashMap<NodeId, Vec<Element>>,
+    fields: HashMap<NodeId, BTreeMap<String, String>>,
     messages: Vec<Message>,
+    logs: Rc<RefCell<Vec<Log>>>,
     clock: Arc<AtomicU64>,
     last_scan: Option<Instant>,
     last_eval: Option<Instant>,
@@ -95,6 +106,7 @@ impl LuauEngine {
         let lua = Lua::new();
         let clock = Arc::new(AtomicU64::new(0));
         let guard = clock.clone();
+        let logs = Rc::new(RefCell::new(Vec::new()));
 
         lua.set_interrupt(move |_| {
             let until = guard.load(Ordering::Relaxed);
@@ -116,11 +128,17 @@ impl LuauEngine {
             outputs: HashMap::new(),
             lines: HashMap::new(),
             elements: HashMap::new(),
+            fields: HashMap::new(),
             messages: Vec::new(),
+            logs: Rc::clone(&logs),
             clock,
             last_scan: None,
             last_eval: None,
         };
+
+        if let Err(error) = install(&engine.lua, &logs) {
+            engine.fail(format!("api: {error}"));
+        }
 
         if let Err(error) = engine.lua.sandbox(true) {
             engine.fail(format!("sandbox: {error}"));
@@ -137,6 +155,37 @@ impl LuauEngine {
         self.messages
             .iter()
             .map(|message| (message.text.as_str(), message.error))
+    }
+
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notice(text.into());
+    }
+
+    pub fn report(&mut self, text: impl Into<String>) {
+        self.fail(text.into());
+    }
+
+    pub fn logs(&self) -> Vec<(String, bool)> {
+        self.logs
+            .borrow()
+            .iter()
+            .map(|log| (log.text.clone(), log.error))
+            .collect()
+    }
+
+    pub fn clear_logs(&self) {
+        self.logs.borrow_mut().clear();
+    }
+
+    pub fn field(&self, id: NodeId, key: &str) -> Option<&str> {
+        self.fields.get(&id)?.get(key).map(String::as_str)
+    }
+
+    pub fn set_field(&mut self, id: NodeId, key: &str, value: impl Into<String>) {
+        self.fields
+            .entry(id)
+            .or_default()
+            .insert(key.to_owned(), value.into());
     }
 
     #[allow(dead_code)]
@@ -322,7 +371,11 @@ impl LuauEngine {
             return Vec::new();
         };
 
-        match self.guarded_multi(&function, (table, state)) {
+        let Some(fields) = self.fields_table(id) else {
+            return Vec::new();
+        };
+
+        match self.guarded_multi(&function, (table, state, fields)) {
             Ok(result) => outputs_from(result, &node.outputs),
             Err(error) => {
                 self.fail(format!("{error}"));
@@ -354,6 +407,28 @@ impl LuauEngine {
         Some(table)
     }
 
+    fn fields_table(&mut self, id: NodeId) -> Option<Table> {
+        let table = match self.lua.create_table() {
+            Ok(table) => table,
+            Err(error) => {
+                self.fail(format!("fields: {error}"));
+                return None;
+            }
+        };
+
+        let values = self.fields.get(&id).cloned();
+
+        if let Some(values) = values {
+            for (key, value) in &values {
+                if let Err(error) = table.set(key.as_str(), value.as_str()) {
+                    self.fail(format!("поле {key}: {error}"));
+                }
+            }
+        }
+
+        Some(table)
+    }
+
     fn call_ui(
         &mut self,
         id: NodeId,
@@ -370,8 +445,11 @@ impl LuauEngine {
         };
 
         let state = self.node_state.get(&id).cloned().unwrap_or(LuaValue::Nil);
+        let Some(fields) = self.fields_table(id) else {
+            return;
+        };
 
-        match self.guarded_multi(&function, (table, state)) {
+        match self.guarded_multi(&function, (table, state, fields)) {
             Ok(result) => {
                 let elements = result.front().map(elements::list_from_lua).unwrap_or_default();
                 self.elements.insert(id, elements);
@@ -447,6 +525,7 @@ impl LuauEngine {
         self.elements.retain(|id, _| live.contains(id));
         self.lines.retain(|id, _| live.contains(id));
         self.node_state.retain(|id, _| live.contains(id));
+        self.fields.retain(|id, _| live.contains(id));
     }
 
     fn notice(&mut self, text: String) {
@@ -459,7 +538,7 @@ impl LuauEngine {
 
     fn push(&mut self, text: String, error: bool) {
         self.messages.push(Message {
-            text,
+            text: text.clone(),
             at: Instant::now(),
             error,
         });
@@ -467,10 +546,125 @@ impl LuauEngine {
         if self.messages.len() > MAX_MESSAGES {
             self.messages.remove(0);
         }
+
+        let mut logs = self.logs.borrow_mut();
+        logs.push(Log { text, error });
+
+        if logs.len() > MAX_LOGS {
+            let overflow = logs.len() - MAX_LOGS;
+            logs.drain(0..overflow);
+        }
     }
 
     fn prune_messages(&mut self) {
         self.messages.retain(|message| message.at.elapsed() < MESSAGE_TTL);
+    }
+}
+
+fn install(lua: &Lua, logs: &Rc<RefCell<Vec<Log>>>) -> mlua::Result<()> {
+    let sink = Rc::clone(logs);
+    let print = lua.create_function(move |_, args: Variadic<LuaValue>| {
+        let text = args.iter().map(value_text).collect::<Vec<_>>().join(" ");
+        let mut logs = sink.borrow_mut();
+        logs.push(Log { text, error: false });
+
+        if logs.len() > MAX_LOGS {
+            let overflow = logs.len() - MAX_LOGS;
+            logs.drain(0..overflow);
+        }
+
+        Ok(())
+    })?;
+    lua.globals().set("print", print)?;
+
+    let nodera = lua.create_table()?;
+    nodera.set(
+        "read_file",
+        lua.create_function(|_, path: String| Ok(read_file(&path)))?,
+    )?;
+    nodera.set(
+        "write_file",
+        lua.create_function(|_, (path, text): (String, String)| {
+            Ok(write_file(&path, &text))
+        })?,
+    )?;
+    nodera.set(
+        "file_exists",
+        lua.create_function(|_, path: String| {
+            Ok(resolve_path(&path).is_ok_and(|full| full.exists()))
+        })?,
+    )?;
+    lua.globals().set("nodera", nodera)?;
+
+    Ok(())
+}
+
+fn value_text(value: &LuaValue) -> String {
+    match value {
+        LuaValue::Nil => "nil".to_owned(),
+        LuaValue::Boolean(value) => value.to_string(),
+        LuaValue::Integer(value) => value.to_string(),
+        LuaValue::Number(value) => value.to_string(),
+        LuaValue::String(value) => value.to_string_lossy(),
+        other => format!("<{}>", other.type_name()),
+    }
+}
+
+fn resolve_path(path: &str) -> Result<PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("пустой путь".to_owned());
+    }
+
+    let candidate = Path::new(path);
+
+    if candidate.is_absolute() {
+        return Err(format!("путь должен быть относительным: {path}"));
+    }
+
+    if candidate
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(format!("путь не может содержать '..': {path}"));
+    }
+
+    let base = std::env::current_dir().map_err(|error| error.to_string())?;
+    Ok(base.join(candidate))
+}
+
+fn read_file(path: &str) -> (Option<String>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    if let Ok(meta) = fs::metadata(&full)
+        && meta.len() > MAX_READ
+    {
+        return (None, Some(format!("{}: файл больше 8 МБ", full.display())));
+    }
+
+    match fs::read_to_string(&full) {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
+    }
+}
+
+fn write_file(path: &str, text: &str) -> (Option<bool>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    if let Some(parent) = full.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return (None, Some(format!("{}: {error}", parent.display())));
+    }
+
+    match fs::write(&full, text) {
+        Ok(()) => (Some(true), None),
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
     }
 }
 
@@ -808,5 +1002,134 @@ return {{
 
         assert!(engine.lines(source).is_empty());
         assert_eq!(engine.lines(add).len(), 1);
+    }
+
+    #[test]
+    fn fields_reach_evaluate_and_ui() {
+        let dir = scratch("fields");
+        written(
+            &dir,
+            "typed.luau",
+            r#"
+return {
+    name = "Typed",
+    category = "Test",
+    inputs = {},
+    outputs = { "value" },
+    evaluate = function(inputs, state, fields)
+        return { value = tonumber(fields.n) or 0 }
+    end,
+    ui = function(inputs, state, fields)
+        return { { type = "number_input", key = "n", value = fields.n or "0" } }
+    end,
+}
+"#,
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        let id = registry
+            .instantiate(&mut graph, registry.id_of("Typed").expect("Typed"), (0.0, 0.0))
+            .expect("typed node");
+
+        engine.evaluate(&graph, &registry, true);
+        assert_eq!(engine.lines(id)[0].1, Value::Number(0.0));
+        assert!(
+            matches!(&engine.elements(id)[0], Element::NumberInput { value, .. } if value == "0")
+        );
+
+        engine.set_field(id, "n", "21");
+        engine.evaluate(&graph, &registry, true);
+
+        assert_eq!(engine.lines(id)[0].1, Value::Number(21.0));
+        assert!(
+            matches!(&engine.elements(id)[0], Element::NumberInput { value, .. } if value == "21")
+        );
+        assert_eq!(engine.field(id, "n"), Some("21"));
+    }
+
+    #[test]
+    fn print_and_engine_notes_land_in_the_console_log() {
+        let dir = scratch("logs");
+        written(
+            &dir,
+            "shout.luau",
+            r#"
+return {
+    name = "Shout",
+    category = "Test",
+    outputs = { "value" },
+    evaluate = function()
+        print("print: hi", 42)
+        return { value = 1 }
+    end,
+}
+"#,
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        registry
+            .instantiate(&mut graph, registry.id_of("Shout").expect("Shout"), (0.0, 0.0))
+            .expect("shout node");
+
+        engine.evaluate(&graph, &registry, true);
+
+        let logs = engine.logs();
+        assert!(logs.iter().any(|(text, _)| text == "print: hi 42"));
+        assert!(logs.iter().any(|(text, _)| text.starts_with("loaded")));
+
+        engine.clear_logs();
+        assert!(engine.logs().is_empty());
+    }
+
+    #[test]
+    fn scripts_can_read_and_write_files_but_not_escape_the_project() {
+        let dir = scratch("files");
+        written(
+            &dir,
+            "fileapi.luau",
+            r#"
+return {
+    name = "FileApi",
+    category = "Test",
+    outputs = { "written", "read", "escaped" },
+    evaluate = function()
+        local ok = nodera.write_file(".build/luau-tests/files/box.txt", "hello")
+        local text = nodera.read_file(".build/luau-tests/files/box.txt")
+        local outside, err = nodera.read_file("../outside.txt")
+        return {
+            written = ok == true,
+            read = text,
+            escaped = outside == nil and err ~= nil,
+        }
+    end,
+}
+"#,
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        let id = registry
+            .instantiate(&mut graph, registry.id_of("FileApi").expect("FileApi"), (0.0, 0.0))
+            .expect("file api node");
+
+        engine.evaluate(&graph, &registry, true);
+
+        let lines = engine.lines(id);
+        assert_eq!(lines[0].1, Value::Bool(true));
+        assert_eq!(lines[1].1, Value::Text("hello".to_owned()));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let _ = fs::remove_file(dir.join("box.txt"));
     }
 }

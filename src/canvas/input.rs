@@ -12,6 +12,7 @@ pub fn handle_interaction(
     ui: &mut egui::Ui,
     response: &Response,
     transform: &CanvasTransform,
+    overlays: &[egui::Rect],
 ) {
     let port_tolerance = state.world_tolerance(10.0);
     let link_tolerance = state.world_tolerance(6.0);
@@ -20,6 +21,10 @@ pub fn handle_interaction(
     match hovered {
         Some((pos, world)) => {
             state.mouse_world = world;
+
+            if response.double_clicked() {
+                open_source(graph, registry, world);
+            }
 
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -52,15 +57,18 @@ pub fn handle_interaction(
         return;
     }
 
-    if ui.input(|i| i.pointer.primary_pressed()) {
+    let on_overlay = hovered
+        .is_some_and(|(point, _)| overlays.iter().any(|rect| rect.contains(point)));
+
+    if ui.input(|i| i.pointer.primary_pressed()) && !on_overlay {
         begin_drag(state, graph, world, port_tolerance, link_tolerance);
     }
 
-    if ui.input(|i| i.pointer.primary_released()) {
+    if ui.input(|i| i.pointer.primary_released()) && !on_overlay {
         finish_drag(state, graph, world, port_tolerance);
     }
 
-    if response.dragged() {
+    if response.dragged() && !on_overlay {
         apply_drag(state, graph, response.drag_delta(), world);
     }
 
@@ -71,6 +79,44 @@ pub fn handle_interaction(
     }
 
     update_cursor(state, ui, response);
+}
+
+pub(super) fn source_path(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    world: (f64, f64),
+) -> Option<std::path::PathBuf> {
+    let node = graph.node_at(world).and_then(|id| graph.node(id))?;
+    script_of(registry, node.kind)
+}
+
+fn script_of(registry: &NodeRegistry, kind: crate::nodes::KindId) -> Option<std::path::PathBuf> {
+    registry.kind(kind)?.script.clone()
+}
+
+fn open_source(graph: &Graph, registry: &NodeRegistry, world: (f64, f64)) {
+    let Some(script) = source_path(graph, registry, world) else {
+        return;
+    };
+    launch(script);
+}
+
+fn open_node_source(graph: &Graph, registry: &NodeRegistry, id: crate::graph::NodeId) {
+    let Some(node) = graph.node(id) else {
+        return;
+    };
+
+    let Some(script) = script_of(registry, node.kind) else {
+        return;
+    };
+    launch(script);
+}
+
+fn launch(script: std::path::PathBuf) {
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", ""])
+        .arg(script)
+        .spawn();
 }
 
 fn node_menu(
@@ -93,6 +139,7 @@ fn node_menu(
     let mut picked = None;
     let mut remove = None;
     let mut focus = None;
+    let mut source = None;
 
     let shown = Popup::context_menu(response)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -100,6 +147,14 @@ fn node_menu(
             ui.set_min_width(230.0);
 
             if let (Some(id), Some(title)) = (subject, subject_title) {
+                if script_of(registry, graph.node(id).map(|node| node.kind).unwrap_or_default())
+                    .is_some()
+                    && ui.button(format!("Open source \"{title}\"")).clicked()
+                {
+                    source = Some(id);
+                    ui.close();
+                }
+
                 if ui.button(format!("Delete \"{title}\"")).clicked() {
                     remove = Some(id);
                     ui.close();
@@ -142,6 +197,10 @@ fn node_menu(
     if let Some(id) = remove {
         graph.remove_node(id);
         state.selected = None;
+    }
+
+    if let Some(id) = source {
+        open_node_source(graph, registry, id);
     }
 
     if let Some(id) = focus {

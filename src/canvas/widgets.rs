@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 
 use super::textures::Textures;
 use super::transform::CanvasTransform;
@@ -11,6 +11,24 @@ const BODY_FILL: Color32 = Color32::from_rgb(26, 26, 30);
 const TRACK: Color32 = Color32::from_rgb(48, 48, 56);
 const BAR: Color32 = Color32::from_rgb(120, 170, 255);
 const MIN_TEXT_PX: f32 = 6.0;
+
+pub struct Placement<'a> {
+    pub element: &'a Element,
+    pub rect: Rect,
+}
+
+pub fn layout<'a>(node: &Node, elements: &'a [Element], transform: &CanvasTransform) -> Vec<Placement<'a>> {
+    let mut placed = Vec::new();
+
+    if !elements.is_empty()
+        && let Some(area) = body_area(transform, node)
+    {
+        let inner = area.shrink(elements::PAD as f32 * transform.scale);
+        stack(elements, transform, inner, &mut placed);
+    }
+
+    placed
+}
 
 pub fn draw(
     painter: &Painter,
@@ -30,8 +48,9 @@ pub fn draw(
     let clipped = painter.with_clip_rect(area.intersect(painter.clip_rect()));
     clipped.rect_filled(area, 3.0 * transform.scale, BODY_FILL);
 
-    let inner = area.shrink(elements::PAD as f32 * transform.scale);
-    stack(&clipped, transform, elements, inner, textures);
+    for placement in layout(node, elements, transform) {
+        draw_element(&clipped, transform, placement.element, placement.rect, textures);
+    }
 }
 
 fn body_area(transform: &CanvasTransform, node: &Node) -> Option<Rect> {
@@ -50,12 +69,11 @@ fn body_area(transform: &CanvasTransform, node: &Node) -> Option<Rect> {
         .then(|| Rect::from_min_max(Pos2::new(rect.min.x, top), Pos2::new(rect.max.x, bottom)))
 }
 
-fn stack(
-    painter: &Painter,
+fn stack<'a>(
+    elements: &'a [Element],
     transform: &CanvasTransform,
-    elements: &[Element],
     area: Rect,
-    textures: &mut Textures,
+    placed: &mut Vec<Placement<'a>>,
 ) {
     let scale = transform.scale;
     let gap = elements::GAP as f32 * scale;
@@ -68,8 +86,48 @@ fn stack(
             Pos2::new(area.max.x, (y + height).min(area.max.y)),
         );
 
-        draw_element(painter, transform, element, cell, textures);
+        placed.push(Placement {
+            element,
+            rect: cell,
+        });
         y += height + gap;
+
+        match element {
+            Element::Row { children } => row(children, transform, cell, placed),
+            Element::Column { children } => stack(children, transform, cell, placed),
+            _ => {}
+        }
+    }
+}
+
+fn row<'a>(
+    children: &'a [Element],
+    transform: &CanvasTransform,
+    area: Rect,
+    placed: &mut Vec<Placement<'a>>,
+) {
+    if children.is_empty() {
+        return;
+    }
+
+    let gap = elements::GAP as f32 * transform.scale;
+    let count = children.len() as f32;
+    let width = ((area.width() - gap * (count - 1.0)) / count).max(1.0);
+    let mut x = area.min.x;
+
+    for child in children {
+        let cell = Rect::from_min_size(Pos2::new(x, area.min.y), Vec2::new(width, area.height()));
+        placed.push(Placement {
+            element: child,
+            rect: cell,
+        });
+        x += width + gap;
+
+        match child {
+            Element::Row { children } => row(children, transform, cell, placed),
+            Element::Column { children } => stack(children, transform, cell, placed),
+            _ => {}
+        }
     }
 }
 
@@ -114,8 +172,10 @@ fn draw_element(
         Element::Image { source, width, .. } => {
             draw_image(painter, transform, source, *width, rect, textures)
         }
-        Element::Row { children } => draw_row(painter, transform, children, rect, textures),
-        Element::Column { children } => stack(painter, transform, children, rect, textures),
+        Element::TextInput { .. } | Element::NumberInput { .. } => {
+            painter.rect_filled(rect, 2.0 * transform.scale, TRACK);
+        }
+        Element::Row { .. } | Element::Column { .. } => {}
         Element::Unknown { kind } => {
             painter.rect_filled(rect, 2.0 * transform.scale, TRACK);
 
@@ -130,29 +190,6 @@ fn draw_element(
                 );
             }
         }
-    }
-}
-
-fn draw_row(
-    painter: &Painter,
-    transform: &CanvasTransform,
-    children: &[Element],
-    rect: Rect,
-    textures: &mut Textures,
-) {
-    if children.is_empty() {
-        return;
-    }
-
-    let gap = elements::GAP as f32 * transform.scale;
-    let count = children.len() as f32;
-    let width = ((rect.width() - gap * (count - 1.0)) / count).max(1.0);
-    let mut x = rect.min.x;
-
-    for child in children {
-        let cell = Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(width, rect.height()));
-        draw_element(painter, transform, child, cell, textures);
-        x += width + gap;
     }
 }
 
@@ -181,7 +218,7 @@ fn draw_image(
 
     painter.image(
         handle.id(),
-        Rect::from_min_size(rect.left_top(), egui::vec2(image_width, height)),
+        Rect::from_min_size(rect.left_top(), Vec2::new(image_width, height)),
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
