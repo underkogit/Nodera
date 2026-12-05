@@ -3,6 +3,7 @@ mod input;
 mod palette;
 pub mod state;
 mod textures;
+mod theme;
 mod transform;
 mod widgets;
 
@@ -16,7 +17,7 @@ use rust_i18n::t;
 
 use state::CanvasState;
 use textures::Textures;
-use transform::CanvasTransform;
+use transform::{CanvasTransform, TextRaster};
 
 use crate::elements::FileMode;
 use crate::graph::{Graph, NodeId};
@@ -26,8 +27,6 @@ use crate::nodes::NodeRegistry;
 use crate::project::Project;
 use crate::ui::dialog;
 
-const FIELD_TRACK: egui::Color32 = egui::Color32::from_rgb(48, 48, 56);
-const FIELD_TEXT: egui::Color32 = egui::Color32::from_rgb(215, 215, 220);
 const BROWSE_MIN: f32 = 9.0;
 const BROWSE_MAX: f32 = 42.0;
 const RUN_SLICE: Duration = Duration::from_millis(12);
@@ -46,6 +45,7 @@ pub struct CVanvas {
     pub engine: LuauEngine,
     pub textures: Textures,
     pub history: History,
+    text_raster: TextRaster,
 }
 
 impl Default for CVanvas {
@@ -82,6 +82,7 @@ impl CVanvas {
             engine,
             textures: Textures::new("nodes"),
             history: History::new(),
+            text_raster: TextRaster::new(),
         }
     }
 
@@ -103,6 +104,7 @@ impl CVanvas {
 
         self.textures.poll(ui.ctx());
         self.sync_bodies();
+        self.text_raster.begin_frame();
 
         let transform = CanvasTransform::new(rect, self.state.zoom, self.state.offset);
         draw::render_background(&painter, &transform);
@@ -131,6 +133,7 @@ impl CVanvas {
             &self.graph,
             &self.engine,
             &mut self.textures,
+            &mut self.text_raster,
         );
 
         let shift_held = ui.input(|i| i.modifiers.shift);
@@ -190,33 +193,31 @@ impl CVanvas {
             .map(|field| (field.node, field.key.clone(), field.rect, field.mode))
             .collect();
 
+        let font = transform::text_style(theme::FIELD_SIZE, scale)
+            .map_or_else(|| FontId::proportional(transform::MIN_READABLE_PX), |style| {
+                FontId::proportional(style.pixels)
+            });
+        let inset = transform.length(theme::FIELD_INSET);
+        let button = transform.length(crate::elements::FILE_BUTTON_WIDTH).clamp(BROWSE_MIN, BROWSE_MAX);
+
         for (node, key, rect, mode) in edits {
             let mut text = self.engine.field(node, &key).unwrap_or("").to_owned();
-            let inner = rect.shrink(3.0 * scale);
+            let inner = rect.shrink(inset);
             let browse = mode.is_some() && inner.width() > BROWSE_MAX;
-            let button = (crate::elements::FILE_BUTTON_WIDTH as f32 * scale)
-                .clamp(BROWSE_MIN, BROWSE_MAX);
             let edit_rect = if browse {
-                Rect::from_min_max(inner.min, egui::pos2(inner.max.x - button - 3.0, inner.max.y))
+                Rect::from_min_max(inner.min, egui::pos2(inner.max.x - button - inset, inner.max.y))
             } else {
                 inner
             };
 
-            let response = ui
-                .scope(|ui| {
-                    let pixels = transform::font_px(13.0, scale).unwrap_or(transform::MIN_TEXT_PX);
-                    ui.style_mut()
-                        .text_styles
-                        .insert(egui::TextStyle::Body, egui::FontId::proportional(pixels));
-
-                    ui.put(
-                        edit_rect,
-                        egui::TextEdit::singleline(&mut text)
-                            .frame(egui::Frame::NONE)
-                            .font(egui::TextStyle::Body),
-                    )
-                })
-                .inner;
+            let response = ui.put(
+                edit_rect,
+                egui::TextEdit::singleline(&mut text)
+                    .frame(egui::Frame::NONE)
+                    .font(font.clone())
+                    .text_color(theme::TEXT)
+                    .align(Align2::LEFT_CENTER),
+            );
 
             if response.changed() {
                 self.engine.set_field(node, &key, text);
@@ -232,15 +233,16 @@ impl CVanvas {
             );
             let response = ui.allocate_rect(rect, Sense::click());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 2.0 * scale, FIELD_TRACK);
+            painter.rect_filled(rect, theme::ELEMENT_RADIUS * scale, theme::TRACK);
 
-            if let Some(pixels) = transform::font_px(11.0, scale) {
-                painter.text(
+            if let Some(style) = transform::text_style(theme::LABEL_SIZE, scale) {
+                style.paint(
+                    &painter,
+                    &mut self.text_raster,
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "…",
-                    FontId::proportional(pixels),
-                    FIELD_TEXT,
+                    theme::TEXT,
                 );
             }
 
@@ -284,6 +286,7 @@ impl CVanvas {
         self.history = History::new();
         self.engine.clear();
         self.textures.clear();
+        self.text_raster.reset();
 
         let snap_position = self.state.snap_position;
         let snap_size = self.state.snap_size;
@@ -1276,5 +1279,159 @@ mod tests {
         );
 
         assert!(!canvas.state.menu_open);
+    }
+
+    fn focus(canvas: &mut CVanvas, zoom: f32) {
+        let (min_x, min_y, max_x, max_y) = canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.title == "Add")
+            .expect("Add node")
+            .bounds();
+        let transform = CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset);
+        let anchor = transform.to_screen((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+
+        canvas.state.zoom_on_position(zoom / canvas.state.zoom, anchor);
+        assert!((canvas.state.zoom - zoom).abs() < 1e-4, "{}", canvas.state.zoom);
+    }
+
+    fn text_height(canvas: &mut CVanvas, ctx: &egui::Context, label: &str) -> f32 {
+        frame(canvas, ctx, Vec::new())
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.size().y)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text {label}"))
+    }
+
+    #[test]
+    fn text_scales_with_the_zoom_past_four_hundred_percent() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let mut measured = Vec::new();
+
+        for zoom in [2.0, 4.0, 8.0] {
+            focus(&mut canvas, zoom);
+            let title = text_height(&mut canvas, &ctx, "Add");
+            let label = text_height(&mut canvas, &ctx, "result");
+            measured.push((title, label));
+        }
+
+        for pair in measured.windows(2) {
+            let (small, big) = (pair[0], pair[1]);
+
+            assert!((big.0 / small.0 - 2.0).abs() < 0.1, "{small:?} {big:?}");
+            assert!((big.1 / small.1 - 2.0).abs() < 0.1, "{small:?} {big:?}");
+
+            let ratio = big.1 / small.1;
+            let title_ratio = big.0 / small.0;
+            assert!((ratio / title_ratio - 1.0).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn the_point_under_the_cursor_keeps_its_place_while_zooming() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let anchor = egui::pos2(520.0, 380.0);
+        let before = CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset)
+            .to_world(anchor);
+
+        for _ in 0..40 {
+            frame(
+                &mut canvas,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(anchor),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, 40.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            );
+        }
+
+        assert!(canvas.state.zoom > 2.0, "{}", canvas.state.zoom);
+
+        let after = CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset)
+            .to_world(anchor);
+
+        assert!((before.0 - after.0).abs() < 0.5, "{before:?} {after:?}");
+        assert!((before.1 - after.1).abs() < 0.5, "{before:?} {after:?}");
+    }
+
+    #[test]
+    #[ignore = "benchmark, run with --ignored --nocapture"]
+    fn zoom_frame_cost() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        for (column, name) in ["Preview", "Text Input", "Number Input", "Output", "Add"]
+            .iter()
+            .enumerate()
+        {
+            let kind = canvas.registry.id_of(name).unwrap_or_else(|| panic!("kind {name}"));
+
+            for row in 0..8 {
+                canvas.registry.instantiate(
+                    &mut canvas.graph,
+                    kind,
+                    (-900.0 + column as f64 * 320.0, 300.0 - row as f64 * 260.0),
+                );
+            }
+        }
+
+        frame(&mut canvas, &ctx, Vec::new());
+        let nodes = canvas.graph.nodes.len();
+        let frames = 40;
+        let mut worst: f64 = 0.0;
+        let began = Instant::now();
+
+        for step in 0..frames {
+            canvas.state.zoom = 0.4 * 2f32.powf(3.0 * step as f32 / frames as f32);
+            let mark = Instant::now();
+            let mut output = frame(&mut canvas, &ctx, Vec::new());
+            let _ = ctx.tessellate(std::mem::take(&mut output.shapes), 1.0);
+            let spent = mark.elapsed().as_secs_f64() * 1000.0;
+
+            if spent > 12.0 {
+                println!("frame {step} (zoom {:.2}): {spent:.1} ms", canvas.state.zoom);
+            }
+
+            worst = worst.max(spent);
+        }
+
+        let total = began.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "zoom_frame_cost: {nodes} nodes, {total:.1} ms total, {:.2} ms avg, {worst:.2} ms worst",
+            total / frames as f64
+        );
+
+        canvas.state.zoom = 1.0;
+        let settled = Instant::now();
+
+        for _ in 0..20 {
+            let mut output = frame(&mut canvas, &ctx, Vec::new());
+            let _ = ctx.tessellate(std::mem::take(&mut output.shapes), 1.0);
+        }
+
+        println!(
+            "settled_frame_cost: {:.2} ms avg at 100%",
+            settled.elapsed().as_secs_f64() * 1000.0 / 20.0
+        );
     }
 }

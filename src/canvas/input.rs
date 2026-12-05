@@ -36,9 +36,7 @@ pub fn handle_interaction(
             }
 
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                state.zoom_on_position(1.0 + scroll * 0.001, pos - transform.rect.center());
-            }
+            state.zoom_by_scroll(scroll, pos);
 
             state.hovered_port = graph.port_at(world, port_tolerance);
             state.hovered_handle = match state.hovered_port {
