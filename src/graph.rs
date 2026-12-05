@@ -29,32 +29,21 @@ pub struct Node {
     pub position: (f64, f64),
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    pub body: f64,
 }
 
 impl Node {
     pub const WIDTH: f64 = 170.0;
     pub const HEADER_HEIGHT: f64 = 30.0;
     pub const PORT_ROW: f64 = 22.0;
-    pub const VALUE_ROW: f64 = 14.0;
     pub const FOOTER: f64 = 10.0;
 
     pub fn rows(&self) -> usize {
         self.inputs.len().max(self.outputs.len())
     }
 
-    pub fn value_rows(&self) -> usize {
-        if self.outputs.is_empty() {
-            self.inputs.len()
-        } else {
-            self.outputs.len()
-        }
-    }
-
     pub fn height(&self) -> f64 {
-        Self::HEADER_HEIGHT
-            + self.rows() as f64 * Self::PORT_ROW
-            + self.value_rows() as f64 * Self::VALUE_ROW
-            + Self::FOOTER
+        Self::HEADER_HEIGHT + self.body + self.rows() as f64 * Self::PORT_ROW + Self::FOOTER
     }
 
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
@@ -78,12 +67,12 @@ impl Node {
     }
 
     pub fn port_position(&self, kind: PortKind, index: usize) -> (f64, f64) {
-        let (min_x, min_y, max_x, _) = self.bounds();
+        let (min_x, _, max_x, max_y) = self.bounds();
         let x = match kind {
             PortKind::Input => min_x,
             PortKind::Output => max_x,
         };
-        let y = min_y + Self::HEADER_HEIGHT + index as f64 * Self::PORT_ROW + Self::PORT_ROW / 2.0;
+        let y = max_y - Self::HEADER_HEIGHT - index as f64 * Self::PORT_ROW - Self::PORT_ROW / 2.0;
         (x, y)
     }
 }
@@ -129,6 +118,7 @@ impl Graph {
             position,
             inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
             outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            body: 0.0,
         });
 
         id
@@ -413,23 +403,37 @@ mod tests {
         assert!(wide_height > small_height);
         assert_eq!(
             wide_height,
-            Node::HEADER_HEIGHT + 3.0 * Node::PORT_ROW + Node::VALUE_ROW + Node::FOOTER
+            Node::HEADER_HEIGHT + 3.0 * Node::PORT_ROW + Node::FOOTER
         );
     }
 
     #[test]
-    fn a_value_row_is_reserved_for_every_output() {
+    fn a_node_box_keeps_only_its_port_rows() {
         let mut graph = Graph::new();
         let two_inputs = add(&mut graph, "In", (0.0, 0.0), &["a", "b"], &[]);
         let two_outputs = add(&mut graph, "Out", (0.0, 0.0), &[], &["a", "b"]);
-        let single = add(&mut graph, "One", (0.0, 0.0), &[], &["out"]);
 
-        assert_eq!(graph.node(two_inputs).unwrap().value_rows(), 2);
-        assert_eq!(graph.node(two_outputs).unwrap().value_rows(), 2);
-        assert_eq!(graph.node(single).unwrap().value_rows(), 1);
+        assert_eq!(
+            graph.node(two_inputs).unwrap().height(),
+            Node::HEADER_HEIGHT + 2.0 * Node::PORT_ROW + Node::FOOTER
+        );
         assert_eq!(
             graph.node(two_outputs).unwrap().height(),
-            Node::HEADER_HEIGHT + 2.0 * Node::PORT_ROW + 2.0 * Node::VALUE_ROW + Node::FOOTER
+            Node::HEADER_HEIGHT + 2.0 * Node::PORT_ROW + Node::FOOTER
         );
+    }
+
+    #[test]
+    fn a_port_sits_below_the_header() {
+        let mut graph = Graph::new();
+        let node = add(&mut graph, "Add", (0.0, 0.0), &["a", "b"], &["result"]);
+        let node = graph.node(node).unwrap();
+        let header_bottom = node.bounds().3 - Node::HEADER_HEIGHT;
+
+        for kind in [PortKind::Input, PortKind::Output] {
+            for index in 0..node.port_count(kind) {
+                assert!(node.port_position(kind, index).1 < header_bottom);
+            }
+        }
     }
 }

@@ -2,9 +2,12 @@ mod draw;
 mod input;
 mod palette;
 mod state;
+mod textures;
 mod transform;
+mod widgets;
 
-use state::CanvasState;
+use state::{CanvasState, Playback};
+use textures::Textures;
 use transform::CanvasTransform;
 
 use crate::graph::Graph;
@@ -16,6 +19,7 @@ pub struct CVanvas {
     pub graph: Graph,
     pub registry: NodeRegistry,
     pub engine: LuauEngine,
+    pub textures: Textures,
 }
 
 impl Default for CVanvas {
@@ -45,13 +49,12 @@ impl CVanvas {
             graph.link(add, 0, output, 0);
         }
 
-        engine.evaluate(&graph, &registry, true);
-
         Self {
             state: CanvasState::default(),
             graph,
             registry,
             engine,
+            textures: Textures::new("nodes"),
         }
     }
 
@@ -63,7 +66,12 @@ impl CVanvas {
         self.state.rect = rect;
 
         let reloaded = self.engine.scan(&mut self.registry, &mut self.graph, false);
-        self.engine.evaluate(&self.graph, &self.registry, reloaded);
+        if self.state.playback.is_playing() {
+            ui.ctx().request_repaint_after(crate::luau::EVAL_INTERVAL);
+            self.engine.evaluate(&self.graph, &self.registry, reloaded);
+        }
+
+        self.sync_bodies();
 
         let transform = CanvasTransform::new(rect, self.state.zoom, self.state.offset);
         draw::render_background(&painter, &transform);
@@ -83,12 +91,54 @@ impl CVanvas {
             &self.state,
             &self.graph,
             &self.engine,
+            &mut self.textures,
         );
 
         let shift_held = ui.input(|i| i.modifiers.shift);
         draw::render_readout(&painter, &self.state, &self.graph, &self.engine, shift_held);
 
         self.controls(ui, rect);
+    }
+
+    fn sync_bodies(&mut self) {
+        for node in &mut self.graph.nodes {
+            node.body = crate::elements::height(self.engine.elements(node.id));
+        }
+    }
+
+    pub fn play(&mut self) {
+        self.state.playback = Playback::Playing;
+        self.engine.evaluate(&self.graph, &self.registry, true);
+        self.sync_bodies();
+    }
+
+    pub fn pause(&mut self) {
+        self.state.playback = Playback::Paused;
+    }
+
+    pub fn stop(&mut self) {
+        self.state.playback = Playback::Stopped;
+        self.engine.reset();
+    }
+
+    pub fn transport(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            if crate::ui::button(ui, "Play", self.state.playback == Playback::Playing).clicked() {
+                self.play();
+            }
+
+            if crate::ui::button(ui, "Pause", self.state.playback == Playback::Paused).clicked() {
+                self.pause();
+            }
+
+            if crate::ui::button(ui, "Stop", self.state.playback == Playback::Stopped).clicked() {
+                self.stop();
+            }
+        });
+
+        ui.add_space(6.0);
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -142,7 +192,7 @@ mod tests {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
     }
 
-    fn frame(canvas: &mut CVanvas, ctx: &egui::Context, events: Vec<egui::Event>) {
+    fn frame(canvas: &mut CVanvas, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(screen()),
             events,
@@ -156,6 +206,7 @@ mod tests {
         });
 
         output.textures_delta.clear();
+        output
     }
 
     fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
@@ -188,8 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_graph_is_evaluated_by_the_luau_scripts() {
-        let canvas = CVanvas::new();
+    fn the_default_graph_is_evaluated_only_while_playing() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
 
         assert!(canvas.registry.id_of("Sine").is_some());
         assert!(canvas.engine.script_count() >= 5);
@@ -200,12 +252,84 @@ mod tests {
             .nodes
             .iter()
             .find(|node| node.title == "Add")
-            .expect("Add node");
-        let lines = canvas.engine.lines(add.id);
+            .expect("Add node")
+            .id;
 
+        assert_eq!(canvas.state.playback, Playback::Stopped);
+        assert!(canvas.engine.lines(add).is_empty());
+
+        frame(&mut canvas, &ctx, Vec::new());
+        assert!(canvas.engine.lines(add).is_empty());
+
+        canvas.play();
+
+        let lines = canvas.engine.lines(add);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "result");
         assert!(matches!(lines[0].1, Value::Number(_)));
+
+        canvas.pause();
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(canvas.engine.lines(add).len(), 1);
+
+        canvas.stop();
+        assert_eq!(canvas.state.playback, Playback::Stopped);
+        assert!(canvas.engine.lines(add).is_empty());
+    }
+
+    #[test]
+    fn a_pause_freezes_the_state_and_a_stop_clears_it() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let counter = canvas.registry.id_of("Counter").expect("Counter script");
+        let counter = canvas
+            .registry
+            .instantiate(&mut canvas.graph, counter, (0.0, 0.0))
+            .expect("counter node");
+
+        canvas.play();
+        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(1.0));
+
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(2.0));
+
+        canvas.pause();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(2.0));
+
+        canvas.stop();
+        canvas.play();
+        assert_eq!(canvas.engine.lines(counter)[0].1, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_node_with_ui_elements_grows_and_loads_its_image() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let preview = canvas.registry.id_of("Preview").expect("Preview script");
+        let preview = canvas
+            .registry
+            .instantiate(&mut canvas.graph, preview, (0.0, 0.0))
+            .expect("preview node");
+
+        let before = canvas.graph.node(preview).expect("node").height();
+        canvas.play();
+        let output = frame(&mut canvas, &ctx, Vec::new());
+
+        assert!(!canvas.engine.elements(preview).is_empty());
+        assert!(canvas.graph.node(preview).expect("node").height() > before);
+        assert_eq!(
+            canvas.textures.get(&ctx, "assets/logo.png").expect("texture").1,
+            [128, 128]
+        );
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()
+        )));
     }
 
     #[test]

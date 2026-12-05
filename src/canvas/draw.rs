@@ -1,10 +1,12 @@
 use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
 
 use super::state::{CanvasState, DragMode, GRID_STEP_MM};
+use super::textures::Textures;
 use super::transform::CanvasTransform;
+use super::widgets;
 use crate::WINDOW_BG;
 use crate::graph::{Graph, PORT_RADIUS, PortKind, link_points};
-use crate::luau::{LuauEngine, Value};
+use crate::luau::LuauEngine;
 
 const NODE_FILL: Color32 = Color32::from_rgb(30, 30, 34);
 const NODE_HEADER: Color32 = Color32::from_rgb(38, 38, 44);
@@ -16,7 +18,7 @@ const PORT_INPUT: Color32 = Color32::from_rgb(120, 200, 160);
 const PORT_OUTPUT: Color32 = Color32::from_rgb(230, 170, 90);
 const TEXT: Color32 = Color32::from_rgb(215, 215, 220);
 const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
-const VALUE_TEXT: Color32 = Color32::from_rgb(130, 200, 230);
+const MIN_TEXT_PX: f32 = 6.0;
 
 pub fn render_background(painter: &Painter, transform: &CanvasTransform) {
     painter.rect_filled(transform.rect, 0.0, WINDOW_BG);
@@ -30,6 +32,7 @@ pub fn render_graph(
     state: &CanvasState,
     graph: &Graph,
     engine: &LuauEngine,
+    textures: &mut Textures,
 ) {
     for (index, link) in graph.links.iter().enumerate() {
         let Some((from, to)) = graph.link_endpoints(link) else {
@@ -61,7 +64,8 @@ pub fn render_graph(
             transform,
             node,
             state.selected == Some(node.id),
-            engine.lines(node.id),
+            engine.elements(node.id),
+            textures,
         );
     }
 }
@@ -158,7 +162,8 @@ fn draw_node(
     transform: &CanvasTransform,
     node: &crate::graph::Node,
     selected: bool,
-    values: &[(String, Value)],
+    elements: &[crate::elements::Element],
+    textures: &mut Textures,
 ) {
     let (min_x, min_y, max_x, max_y) = node.bounds();
     let rect = Rect::from_two_pos(
@@ -190,13 +195,19 @@ fn draw_node(
         StrokeKind::Inside,
     );
 
-    painter.text(
-        Pos2::new(rect.min.x + 8.0, header.center().y),
-        egui::Align2::LEFT_CENTER,
-        &node.title,
-        FontId::proportional(13.0),
-        TEXT,
-    );
+    let title_font = 13.0 * transform.scale;
+
+    if title_font >= MIN_TEXT_PX {
+        painter.text(
+            Pos2::new(rect.min.x + 8.0 * transform.scale, header.center().y),
+            egui::Align2::LEFT_CENTER,
+            &node.title,
+            FontId::proportional(title_font),
+            TEXT,
+        );
+    }
+
+    widgets::draw(painter, transform, node, elements, textures);
 
     for kind in [PortKind::Input, PortKind::Output] {
         for index in 0..node.port_count(kind) {
@@ -209,7 +220,11 @@ fn draw_node(
 
             painter.circle_filled(center, PORT_RADIUS as f32 * transform.scale, color);
 
-            if let Some(label) = node.port_label(kind, index) {
+            let label_font = 11.0 * transform.scale;
+
+            if label_font >= MIN_TEXT_PX
+                && let Some(label) = node.port_label(kind, index)
+            {
                 let offset = (PORT_RADIUS + 6.0) as f32 * transform.scale;
                 let (anchor, x) = match kind {
                     PortKind::Input => (egui::Align2::LEFT_CENTER, center.x + offset),
@@ -219,48 +234,13 @@ fn draw_node(
                     Pos2::new(x, center.y),
                     anchor,
                     label,
-                    FontId::proportional(11.0),
+                    FontId::proportional(label_font),
                     TEXT_DIM,
                 );
             }
         }
     }
 
-    draw_values(painter, transform, node, values);
-}
-
-fn draw_values(
-    painter: &Painter,
-    transform: &CanvasTransform,
-    node: &crate::graph::Node,
-    values: &[(String, Value)],
-) {
-    let (min_x, min_y, _, _) = node.bounds();
-    let start = min_y
-        + crate::graph::Node::HEADER_HEIGHT
-        + node.rows() as f64 * crate::graph::Node::PORT_ROW;
-
-    for (index, (name, value)) in values.iter().enumerate() {
-        let world = start + (index as f64 + 0.5) * crate::graph::Node::VALUE_ROW;
-        let position = transform.to_screen(min_x + 8.0, world);
-
-        painter.text(
-            position,
-            egui::Align2::LEFT_CENTER,
-            fit(&format!("{name} = {}", value.display()), 26),
-            FontId::monospace(10.0),
-            VALUE_TEXT,
-        );
-    }
-}
-
-fn fit(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-
-    let head: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{head}…")
 }
 
 fn draw_grid(painter: &Painter, transform: &CanvasTransform, step_mm: f64) {

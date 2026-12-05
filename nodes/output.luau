@@ -3,6 +3,9 @@ return {
     category = "Output",
     inputs = { "value" },
     outputs = {},
-    evaluate = function()
+    ui = function(inputs)
+        return {
+            { type = "text", value = "value: " .. tostring(inputs.value) },
+        }
     end,
 }

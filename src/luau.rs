@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState};
 
+use crate::elements::{self, Element};
 use crate::graph::{Graph, NodeId};
 use crate::nodes::{KindSpec, NodeRegistry};
 
@@ -25,15 +26,6 @@ pub enum Value {
 }
 
 impl Value {
-    pub fn display(&self) -> String {
-        match self {
-            Value::Nil => "nil".to_owned(),
-            Value::Bool(value) => value.to_string(),
-            Value::Number(value) => format!("{value}"),
-            Value::Text(value) => format!("\"{value}\""),
-        }
-    }
-
     fn from_lua(value: &LuaValue) -> Self {
         match value {
             LuaValue::Nil => Value::Nil,
@@ -74,6 +66,7 @@ impl Stamp {
 struct Script {
     init: Option<Function>,
     evaluate: Option<Function>,
+    ui: Option<Function>,
 }
 
 struct Message {
@@ -90,6 +83,7 @@ pub struct LuauEngine {
     node_state: HashMap<NodeId, LuaValue>,
     outputs: HashMap<NodeId, Vec<Value>>,
     lines: HashMap<NodeId, Vec<(String, Value)>>,
+    elements: HashMap<NodeId, Vec<Element>>,
     messages: Vec<Message>,
     clock: Arc<AtomicU64>,
     last_scan: Option<Instant>,
@@ -121,6 +115,7 @@ impl LuauEngine {
             node_state: HashMap::new(),
             outputs: HashMap::new(),
             lines: HashMap::new(),
+            elements: HashMap::new(),
             messages: Vec::new(),
             clock,
             last_scan: None,
@@ -144,13 +139,19 @@ impl LuauEngine {
             .map(|message| (message.text.as_str(), message.error))
     }
 
+    #[allow(dead_code)]
     pub fn lines(&self, id: NodeId) -> &[(String, Value)] {
         self.lines.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn elements(&self, id: NodeId) -> &[Element] {
+        self.elements.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn reset(&mut self) {
         self.outputs.clear();
         self.lines.clear();
+        self.elements.clear();
         self.node_state.clear();
         self.messages.clear();
         self.last_eval = None;
@@ -223,6 +224,7 @@ impl LuauEngine {
 
         self.forget_missing(graph);
         self.lines.clear();
+        self.elements.clear();
 
         for id in evaluation_order(graph) {
             let Some(node) = graph.node(id) else {
@@ -230,12 +232,16 @@ impl LuauEngine {
             };
 
             let inputs = self.gather_inputs(graph, node);
-            let (init, evaluate) = match registry
+            let (init, evaluate, ui) = match registry
                 .kind(node.kind)
                 .and_then(|kind| self.scripts.get(&kind.name))
             {
-                Some(script) => (script.init.clone(), script.evaluate.clone()),
-                None => (None, None),
+                Some(script) => (
+                    script.init.clone(),
+                    script.evaluate.clone(),
+                    script.ui.clone(),
+                ),
+                None => (None, None, None),
             };
 
             let outputs = match evaluate {
@@ -243,6 +249,7 @@ impl LuauEngine {
                 None => inputs.clone(),
             };
 
+            self.call_ui(id, ui, node, &inputs);
             self.store(id, node, inputs, outputs);
         }
     }
@@ -311,11 +318,25 @@ impl LuauEngine {
             }
         };
 
+        let Some(table) = self.inputs_table(node, inputs) else {
+            return Vec::new();
+        };
+
+        match self.guarded_multi(&function, (table, state)) {
+            Ok(result) => outputs_from(result, &node.outputs),
+            Err(error) => {
+                self.fail(format!("{error}"));
+                Vec::new()
+            }
+        }
+    }
+
+    fn inputs_table(&mut self, node: &crate::graph::Node, inputs: &[Value]) -> Option<Table> {
         let table = match self.lua.create_table() {
             Ok(table) => table,
             Err(error) => {
                 self.fail(format!("table: {error}"));
-                return Vec::new();
+                return None;
             }
         };
 
@@ -330,12 +351,32 @@ impl LuauEngine {
             }
         }
 
+        Some(table)
+    }
+
+    fn call_ui(
+        &mut self,
+        id: NodeId,
+        ui: Option<Function>,
+        node: &crate::graph::Node,
+        inputs: &[Value],
+    ) {
+        let Some(function) = ui else {
+            return;
+        };
+
+        let Some(table) = self.inputs_table(node, inputs) else {
+            return;
+        };
+
+        let state = self.node_state.get(&id).cloned().unwrap_or(LuaValue::Nil);
+
         match self.guarded_multi(&function, (table, state)) {
-            Ok(result) => outputs_from(result, &node.outputs),
-            Err(error) => {
-                self.fail(format!("{error}"));
-                Vec::new()
+            Ok(result) => {
+                let elements = result.front().map(elements::list_from_lua).unwrap_or_default();
+                self.elements.insert(id, elements);
             }
+            Err(error) => self.fail(format!("ui: {error}")),
         }
     }
 
@@ -386,6 +427,7 @@ impl LuauEngine {
         let script = Script {
             init: field::<Function>(&table, "init")?,
             evaluate: field::<Function>(&table, "evaluate")?,
+            ui: field::<Function>(&table, "ui")?,
         };
 
         let spec = KindSpec {
@@ -402,6 +444,7 @@ impl LuauEngine {
     fn forget_missing(&mut self, graph: &Graph) {
         let live: HashSet<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
         self.outputs.retain(|id, _| live.contains(id));
+        self.elements.retain(|id, _| live.contains(id));
         self.lines.retain(|id, _| live.contains(id));
         self.node_state.retain(|id, _| live.contains(id));
     }
@@ -637,6 +680,81 @@ return {{
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "result");
         assert_eq!(lines[0].1, Value::Number(14.0));
+    }
+
+    fn panel(ui: &str) -> String {
+        format!(
+            r#"
+return {{
+    name = "Panel",
+    category = "Test",
+    inputs = {{ "value" }},
+    outputs = {{}},
+    ui = {ui},
+}}
+"#
+        )
+    }
+
+    fn with_panel(dir: &Path, ui: &str) -> (LuauEngine, NodeRegistry, Graph, NodeId) {
+        written(dir, "const.luau", CONST);
+        written(dir, "double.luau", &double("2"));
+        written(dir, "panel.luau", &panel(ui));
+
+        let (mut engine, registry, mut graph, sink) = chain(dir);
+        let panel = registry
+            .instantiate(&mut graph, registry.id_of("Panel").expect("Panel"), (400.0, 0.0))
+            .expect("panel node");
+        assert!(graph.link(sink, 0, panel, 0));
+
+        engine.evaluate(&graph, &registry, true);
+        (engine, registry, graph, panel)
+    }
+
+    #[test]
+    fn a_ui_function_fills_the_node_body_with_elements() {
+        let dir = scratch("ui");
+        let ui = r#"function(inputs)
+        return {
+            { type = "text", value = "got " .. tostring(inputs.value) },
+            { type = "image", source = "assets/logo.png", height = 40 },
+        }
+    end"#;
+
+        let (engine, _, _, panel) = with_panel(&dir, ui);
+        let elements = engine.elements(panel);
+
+        assert_eq!(elements.len(), 2);
+        assert_eq!(
+            elements[0],
+            Element::Text {
+                value: "got 14".to_owned(),
+                size: crate::elements::DEFAULT_TEXT_SIZE,
+                color: None,
+            }
+        );
+        assert!(
+            matches!(&elements[1], Element::Image { source, height, .. }
+                if source == "assets/logo.png" && *height == 40.0)
+        );
+        assert!((crate::elements::height(elements) - 73.55).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_failing_ui_reports_a_message_and_leaves_the_body_empty() {
+        let dir = scratch("ui-broken");
+        let ui = r#"function()
+        error("boom")
+    end"#;
+
+        let (engine, _, _, panel) = with_panel(&dir, ui);
+
+        assert!(engine.elements(panel).is_empty());
+        assert!(
+            engine
+                .messages()
+                .any(|(text, error)| error && text.starts_with("ui:"))
+        );
     }
 
     #[test]

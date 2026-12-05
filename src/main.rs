@@ -1,7 +1,9 @@
 mod canvas;
+mod elements;
 mod graph;
 mod luau;
 mod nodes;
+mod ui;
 
 use canvas::CVanvas;
 
@@ -32,9 +34,24 @@ impl eframe::App for NoderaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Frame::default()
-            .fill(WINDOW_BG)
-            .show(ui, |ui| self.canvas.ui(ui));
+        egui::Frame::default().fill(WINDOW_BG).show(ui, |ui| {
+            egui::Panel::top("menu")
+                .resizable(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui::button(ui, "File", false);
+                        let _ = ui::button(ui, "View", false);
+                    });
+                });
+
+            egui::Panel::bottom("transport")
+                .resizable(false)
+                .show(ui, |ui| self.canvas.transport(ui));
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default())
+                .show(ui, |ui| self.canvas.ui(ui));
+        });
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
