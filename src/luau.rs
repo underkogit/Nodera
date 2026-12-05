@@ -148,6 +148,14 @@ impl LuauEngine {
         self.lines.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    pub fn reset(&mut self) {
+        self.outputs.clear();
+        self.lines.clear();
+        self.node_state.clear();
+        self.messages.clear();
+        self.last_eval = None;
+    }
+
     pub fn scan(&mut self, registry: &mut NodeRegistry, graph: &mut Graph, force: bool) -> bool {
         if !force && self.last_scan.is_some_and(|at| at.elapsed() < SCAN_INTERVAL) {
             return false;

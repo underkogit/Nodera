@@ -6,6 +6,20 @@ pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 100.0;
 pub const GRID_STEP_MM: f64 = 10.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Playback {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+impl Playback {
+    pub fn is_playing(self) -> bool {
+        matches!(self, Playback::Playing)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum DragMode {
     #[default]
@@ -22,6 +36,7 @@ pub enum DragMode {
 }
 
 pub struct CanvasState {
+    pub playback: Playback,
     pub zoom: f32,
     pub offset: Vec2,
     pub rect: Rect,
@@ -38,6 +53,7 @@ pub struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
+            playback: Playback::default(),
             zoom: 1.0,
             offset: Vec2::ZERO,
             rect: Rect::NOTHING,
