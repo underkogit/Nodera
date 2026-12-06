@@ -59,6 +59,8 @@ pub struct LuauEngine {
     fields: HashMap<NodeId, BTreeMap<String, String>>,
     durations: HashMap<NodeId, f64>,
     messages: Vec<Message>,
+    skipped: HashSet<NodeId>,
+    gates: HashMap<NodeId, bool>,
     logs: Rc<RefCell<Vec<Log>>>,
     clock: Arc<AtomicU64>,
     last_scan: Option<Instant>,
@@ -99,6 +101,8 @@ impl LuauEngine {
             fields: HashMap::new(),
             durations: HashMap::new(),
             messages: Vec::new(),
+            skipped: HashSet::new(),
+            gates: HashMap::new(),
             logs: Rc::clone(&logs),
             clock,
             last_scan: None,
@@ -205,6 +209,8 @@ impl LuauEngine {
         self.elements.clear();
         self.node_state.clear();
         self.durations.clear();
+        self.skipped.clear();
+        self.gates.clear();
         self.messages.clear();
         self.last_eval = None;
         self.last_ui = None;
@@ -275,9 +281,51 @@ impl LuauEngine {
         self.forget_missing(graph);
         self.lines.clear();
         self.elements.clear();
+        self.skipped.clear();
+        self.gates.clear();
         self.last_eval = Some(Instant::now());
 
         evaluation_order(graph)
+    }
+
+    pub fn is_skipped(&self, id: NodeId) -> bool {
+        self.skipped.contains(&id)
+    }
+
+    pub fn flag(&self, id: NodeId) -> Option<bool> {
+        self.gates.get(&id).copied()
+    }
+
+    fn gate_open(&self, graph: &Graph, node: &crate::graph::Node) -> bool {
+        let Some(parent) = node.parent else {
+            return true;
+        };
+
+        if graph.node(parent).is_none() {
+            return true;
+        }
+
+        self.gates.get(&parent).copied().unwrap_or(true)
+    }
+
+    fn skip_node(&mut self, node: &crate::graph::Node) {
+        self.skipped.insert(node.id);
+        self.elements.remove(&node.id);
+        self.lines.remove(&node.id);
+        self.durations.remove(&node.id);
+
+        if node.container {
+            self.gates.insert(node.id, false);
+        }
+
+        let value = if node.container {
+            Value::Bool(false)
+        } else {
+            Value::Nil
+        };
+
+        self.outputs.insert(node.id, vec![value; node.outputs.len()]);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn evaluate_node(&mut self, graph: &Graph, registry: &NodeRegistry, id: NodeId) {
@@ -285,9 +333,20 @@ impl LuauEngine {
             return;
         };
 
+        if !self.gate_open(graph, node) {
+            self.skip_node(node);
+            return;
+        }
+
+        self.skipped.remove(&id);
+
         let started = Instant::now();
         let inputs = self.gather_inputs(graph, node);
         let (init, evaluate, ui) = self.callbacks(registry, node);
+
+        if node.container {
+            self.gates.insert(id, run_of(&inputs));
+        }
 
         let outputs = match evaluate {
             Some(function) => self.call_node(id, function, init, node, &inputs),
@@ -334,6 +393,13 @@ impl LuauEngine {
                 continue;
             };
 
+            if !self.gate_open(graph, node) {
+                self.skip_node(node);
+                continue;
+            }
+
+            self.skipped.remove(&id);
+
             let inputs = self.gather_inputs(graph, node);
             let (_, _, ui) = self.callbacks(registry, node);
             self.call_ui(id, ui, node, &inputs);
@@ -353,6 +419,8 @@ impl LuauEngine {
             node.title.hash(&mut hasher);
             node.inputs.hash(&mut hasher);
             node.outputs.hash(&mut hasher);
+            node.container.hash(&mut hasher);
+            node.parent.hash(&mut hasher);
         }
 
         for link in &graph.links {
@@ -616,6 +684,14 @@ fn trim_logs(logs: &mut Vec<Log>) {
     if logs.len() > MAX_LOGS {
         let overflow = logs.len() - MAX_LOGS;
         logs.drain(0..overflow);
+    }
+}
+
+fn run_of(inputs: &[Value]) -> bool {
+    match inputs.first() {
+        Some(Value::Bool(run)) => *run,
+        Some(Value::Nil) | None => true,
+        Some(_) => false,
     }
 }
 
@@ -1067,5 +1143,160 @@ return {
         assert!(engine.logs().iter().any(|(text, error)| *error
             && text.contains("inputs")
             && text.contains("number")));
+    }
+
+    const FLAG: &str = r#"
+return {
+    name = "Flag",
+    category = "Test",
+    outputs = { { "value", "bool" } },
+    evaluate = function(inputs, state, fields)
+        return { value = fields.value == "true" }
+    end,
+}
+"#;
+
+    const ZONE: &str = r#"
+return {
+    name = "Zone",
+    category = "Test",
+    container = true,
+    inputs = { { "run", "bool" } },
+    outputs = { { "run", "bool" } },
+}
+"#;
+
+    const TICK: &str = r#"
+return {
+    name = "Tick",
+    category = "Test",
+    outputs = { { "value", "number" } },
+    evaluate = function()
+        print("tick")
+        return { value = 1 }
+    end,
+}
+"#;
+
+    fn zoned(dir: &Path, run: Option<&str>) -> (LuauEngine, NodeRegistry, Graph, NodeId, NodeId) {
+        written(dir, "flag.luau", FLAG);
+        written(dir, "zone.luau", ZONE);
+        written(dir, "tick.luau", TICK);
+
+        let mut engine = LuauEngine::new(dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        let zone = registry
+            .instantiate(&mut graph, registry.id_of("Zone").expect("Zone"), (0.0, 0.0))
+            .expect("zone node");
+        let tick = registry
+            .instantiate(
+                &mut graph,
+                registry.id_of("Tick").expect("Tick"),
+                (200.0, 0.0),
+            )
+            .expect("tick node");
+
+        graph.node_mut(tick).unwrap().parent = Some(zone);
+
+        if let Some(value) = run {
+            let flag = registry
+                .instantiate(
+                    &mut graph,
+                    registry.id_of("Flag").expect("Flag"),
+                    (-200.0, 0.0),
+                )
+                .expect("flag node");
+
+            assert!(graph.link(flag, 0, zone, 0));
+            engine.set_field(flag, "value", value);
+        }
+
+        engine.evaluate(&graph, &registry, true);
+        (engine, registry, graph, zone, tick)
+    }
+
+    #[test]
+    fn a_container_stays_out_of_the_values_until_it_is_linked() {
+        let dir = scratch("zone-plain");
+        let (engine, _, _, zone, tick) = zoned(&dir, None);
+
+        assert!(!engine.is_skipped(zone));
+        assert!(!engine.is_skipped(tick));
+        assert_eq!(engine.lines(tick)[0].1, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_closed_container_skips_the_nodes_inside_it() {
+        let dir = scratch("zone-closed");
+        let (engine, _, _, zone, tick) = zoned(&dir, Some("false"));
+
+        assert!(!engine.is_skipped(zone));
+        assert!(engine.is_skipped(tick));
+        assert!(engine.lines(tick).is_empty());
+        assert!(!engine.logs().iter().any(|(text, _)| text == "tick"));
+    }
+
+    #[test]
+    fn an_open_container_runs_the_nodes_inside_it() {
+        let dir = scratch("zone-open");
+        let (engine, _, _, _, tick) = zoned(&dir, Some("true"));
+
+        assert!(!engine.is_skipped(tick));
+        assert_eq!(engine.lines(tick)[0].1, Value::Number(1.0));
+        assert!(engine.logs().iter().any(|(text, _)| text == "tick"));
+    }
+
+    #[test]
+    fn a_closed_container_slams_shut_the_containers_inside_it() {
+        let dir = scratch("zone-nested");
+        written(&dir, "flag.luau", FLAG);
+        written(&dir, "zone.luau", ZONE);
+        written(&dir, "tick.luau", TICK);
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        let outer = registry
+            .instantiate(&mut graph, registry.id_of("Zone").expect("Zone"), (0.0, 0.0))
+            .expect("outer");
+        let inner = registry
+            .instantiate(
+                &mut graph,
+                registry.id_of("Zone").expect("Zone"),
+                (100.0, -400.0),
+            )
+            .expect("inner");
+        let tick = registry
+            .instantiate(
+                &mut graph,
+                registry.id_of("Tick").expect("Tick"),
+                (200.0, -400.0),
+            )
+            .expect("tick");
+        let flag = registry
+            .instantiate(
+                &mut graph,
+                registry.id_of("Flag").expect("Flag"),
+                (-200.0, 0.0),
+            )
+            .expect("flag");
+
+        assert!(graph.link(flag, 0, outer, 0));
+        engine.set_field(flag, "value", "false");
+
+        graph.node_mut(inner).unwrap().parent = Some(outer);
+        graph.node_mut(tick).unwrap().parent = Some(inner);
+
+        engine.evaluate(&graph, &registry, true);
+
+        assert!(!engine.is_skipped(outer));
+        assert!(engine.is_skipped(inner));
+        assert!(engine.is_skipped(tick));
+        assert!(!engine.logs().iter().any(|(text, _)| text == "tick"));
     }
 }

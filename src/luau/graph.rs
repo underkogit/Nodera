@@ -68,6 +68,16 @@ pub(super) fn evaluation_order(graph: &Graph) -> Vec<NodeId> {
         }
     }
 
+    for node in &graph.nodes {
+        if let Some(count) = node
+            .parent
+            .filter(|parent| *parent != node.id && pending.contains_key(parent))
+            .and_then(|_| pending.get_mut(&node.id))
+        {
+            *count += 1;
+        }
+    }
+
     let mut queue: Vec<NodeId> = graph
         .nodes
         .iter()
@@ -89,6 +99,15 @@ pub(super) fn evaluation_order(graph: &Graph) -> Vec<NodeId> {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     queue.push(link.to.node);
+                }
+            }
+        }
+
+        for node in graph.nodes.iter().filter(|node| node.parent == Some(id)) {
+            if let Some(count) = pending.get_mut(&node.id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    queue.push(node.id);
                 }
             }
         }
@@ -144,5 +163,35 @@ mod tests {
         let values = outputs_from(result, &names(&["text", "ok"]));
 
         assert_eq!(values[1], Value::Nil);
+    }
+
+    #[test]
+    fn a_container_is_ordered_before_the_nodes_inside_it() {
+        let mut graph = Graph::new();
+        let zone = graph.add_node(
+            crate::nodes::KindId(1),
+            "Zone",
+            (0.0, 0.0),
+            crate::graph::Node::default_container_size(),
+            &[],
+            &[],
+        );
+        let member = graph.add_node(
+            crate::nodes::KindId(2),
+            "Member",
+            (40.0, 40.0),
+            crate::graph::Node::default_size(),
+            &[],
+            &[],
+        );
+
+        graph.node_mut(zone).unwrap().container = true;
+        graph.node_mut(member).unwrap().parent = Some(zone);
+
+        let order = evaluation_order(&graph);
+        let container_at = order.iter().position(|id| *id == zone).expect("zone");
+        let member_at = order.iter().position(|id| *id == member).expect("member");
+
+        assert!(container_at < member_at);
     }
 }

@@ -94,6 +94,8 @@ pub struct Node {
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
     pub body: f64,
+    pub container: bool,
+    pub parent: Option<NodeId>,
 }
 
 impl Node {
@@ -103,9 +105,16 @@ impl Node {
     pub const PORT_ROW: f64 = 22.0;
     pub const FOOTER: f64 = 10.0;
     pub const GRID_STEP: f64 = 10.0;
+    pub const CONTAINER_WIDTH: f64 = 460.0;
+    pub const CONTAINER_HEIGHT: f64 = 300.0;
+    pub const CONTAINER_GRIP: f64 = 10.0;
 
     pub fn default_size() -> (f64, f64) {
         (Self::DEFAULT_WIDTH, 0.0)
+    }
+
+    pub fn default_container_size() -> (f64, f64) {
+        (Self::CONTAINER_WIDTH, Self::CONTAINER_HEIGHT)
     }
 
     pub fn rows(&self) -> usize {
@@ -134,6 +143,20 @@ impl Node {
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
         let (x, y) = self.position;
         (x, y, x + self.width(), y + self.height())
+    }
+
+    pub fn grabbable(&self, point: (f64, f64)) -> bool {
+        let (min_x, min_y, max_x, max_y) = self.bounds();
+
+        if !contains((min_x, min_y, max_x, max_y), point) {
+            return false;
+        }
+
+        point.1 >= max_y - Self::HEADER_HEIGHT
+            || point.0 <= min_x + Self::CONTAINER_GRIP
+            || point.0 >= max_x - Self::CONTAINER_GRIP
+            || point.1 <= min_y + Self::CONTAINER_GRIP
+            || point.1 >= max_y - Self::CONTAINER_GRIP
     }
 
     pub fn port_count(&self, kind: PortKind) -> usize {
@@ -277,6 +300,8 @@ impl Graph {
             inputs: inputs.to_vec(),
             outputs: outputs.to_vec(),
             body: 0.0,
+            container: false,
+            parent: None,
         })
     }
 
@@ -309,6 +334,8 @@ impl Graph {
             inputs: inputs.to_vec(),
             outputs: outputs.to_vec(),
             body: 0.0,
+            container: false,
+            parent: None,
         })
     }
 
@@ -331,6 +358,12 @@ impl Graph {
     pub fn remove_node(&mut self, id: NodeId) {
         self.nodes.retain(|node| node.id != id);
         self.links.retain(|link| link.from.node != id && link.to.node != id);
+
+        for node in &mut self.nodes {
+            if node.parent == Some(id) {
+                node.parent = None;
+            }
+        }
     }
 
     pub fn connect(&mut self, from: PortRef, to: PortRef) -> bool {
@@ -373,11 +406,103 @@ impl Graph {
     }
 
     pub fn node_at(&self, world: (f64, f64)) -> Option<NodeId> {
+        let plain = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|node| !node.container && contains(node.bounds(), world));
+
+        if let Some(node) = plain {
+            return Some(node.id);
+        }
+
         self.nodes
             .iter()
             .rev()
-            .find(|node| contains(node.bounds(), world))
+            .find(|node| node.container && node.grabbable(world))
             .map(|node| node.id)
+    }
+
+    pub fn adopt(&mut self, id: NodeId) {
+        let Some(node) = self.node(id) else {
+            return;
+        };
+
+        let (min_x, min_y, max_x, max_y) = node.bounds();
+        let center = ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+
+        let candidates: Vec<(NodeId, f64)> = self
+            .nodes
+            .iter()
+            .filter(|other| other.container && other.id != id)
+            .filter(|other| contains(other.bounds(), center))
+            .filter(|other| !self.descends_from(other.id, id))
+            .map(|other| (other.id, area(other.bounds())))
+            .collect();
+
+        let parent = candidates
+            .into_iter()
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
+            .map(|(id, _)| id);
+
+        if let Some(node) = self.node_mut(id) {
+            node.parent = parent;
+        }
+    }
+
+    pub fn members(&self, id: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut queue = vec![id];
+
+        while let Some(current) = queue.pop() {
+            for node in self.nodes.iter().filter(|node| node.parent == Some(current)) {
+                if !found.contains(&node.id) {
+                    found.push(node.id);
+                    queue.push(node.id);
+                }
+            }
+        }
+
+        found
+    }
+
+    pub fn adopt_all(&mut self) {
+        let ids: Vec<NodeId> = self.nodes.iter().map(|node| node.id).collect();
+
+        for id in ids {
+            self.adopt(id);
+        }
+    }
+
+    pub fn depth(&self, id: NodeId) -> usize {
+        let mut depth = 0;
+        let mut current = self.node(id).and_then(|node| node.parent);
+
+        while let Some(parent) = current {
+            depth += 1;
+
+            if depth > self.nodes.len() {
+                break;
+            }
+
+            current = self.node(parent).and_then(|node| node.parent);
+        }
+
+        depth
+    }
+
+    fn descends_from(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut current = self.node(node).and_then(|node| node.parent);
+
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+
+            current = self.node(id).and_then(|node| node.parent);
+        }
+
+        false
     }
 
     pub fn handle_at(&self, world: (f64, f64), reach: f64) -> Option<(NodeId, Handle)> {
@@ -436,6 +561,10 @@ pub fn bezier_point(points: [(f64, f64); 4], t: f64) -> (f64, f64) {
 
 fn contains((min_x, min_y, max_x, max_y): (f64, f64, f64, f64), (x, y): (f64, f64)) -> bool {
     x >= min_x && x <= max_x && y >= min_y && y <= max_y
+}
+
+fn area((min_x, min_y, max_x, max_y): (f64, f64, f64, f64)) -> f64 {
+    (max_x - min_x) * (max_y - min_y)
 }
 
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -853,5 +982,88 @@ mod tests {
             .resize_from(Handle::Right, start, (-500.0, 0.0), false);
 
         assert_eq!(graph.node(node).unwrap().width(), Node::MIN_WIDTH);
+    }
+
+    fn container(graph: &mut Graph, position: (f64, f64)) -> NodeId {
+        let id = graph.add_node(
+            KindId::default(),
+            "Zone",
+            position,
+            Node::default_container_size(),
+            &[Port::new("run")],
+            &[Port::new("run")],
+        );
+
+        if let Some(node) = graph.node_mut(id) {
+            node.container = true;
+        }
+
+        id
+    }
+
+    #[test]
+    fn a_container_is_grabbed_by_its_header_and_its_border() {
+        let mut graph = Graph::new();
+        let zone = container(&mut graph, (0.0, 0.0));
+        let (min_x, min_y, max_x, max_y) = graph.node(zone).unwrap().bounds();
+
+        assert_eq!(graph.node_at((min_x + 40.0, max_y - 10.0)), Some(zone));
+        assert_eq!(graph.node_at((min_x + 3.0, min_y + 40.0)), Some(zone));
+        assert_eq!(graph.node_at((max_x - 3.0, min_y + 40.0)), Some(zone));
+        assert_eq!(graph.node_at((max_x - 40.0, min_y + 40.0)), None);
+    }
+
+    #[test]
+    fn a_node_inside_a_container_keeps_the_click() {
+        let mut graph = Graph::new();
+        let zone = container(&mut graph, (0.0, 0.0));
+        let inner = add(&mut graph, "Inner", (100.0, 60.0), &[], &[]);
+        graph.node_mut(inner).unwrap().parent = Some(zone);
+
+        let (min_x, min_y, max_x, max_y) = graph.node(inner).unwrap().bounds();
+        let center = ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+
+        assert_eq!(graph.node_at(center), Some(inner));
+    }
+
+    #[test]
+    fn dropping_a_node_inside_a_container_makes_it_a_member() {
+        let mut graph = Graph::new();
+        let zone = container(&mut graph, (0.0, 0.0));
+        let node = add(&mut graph, "Node", (100.0, 100.0), &[], &[]);
+
+        graph.adopt(node);
+        assert_eq!(graph.node(node).unwrap().parent, Some(zone));
+
+        graph.node_mut(node).unwrap().position = (900.0, 900.0);
+        graph.adopt(node);
+        assert_eq!(graph.node(node).unwrap().parent, None);
+    }
+
+    #[test]
+    fn a_nested_container_takes_the_innermost_parent() {
+        let mut graph = Graph::new();
+        let outer = container(&mut graph, (0.0, 0.0));
+        let inner = container(&mut graph, (60.0, 60.0));
+        graph.node_mut(inner).unwrap().size = (120.0, 120.0);
+
+        let node = add(&mut graph, "Node", (80.0, 80.0), &[], &[]);
+        graph.adopt_all();
+
+        assert_eq!(graph.node(node).unwrap().parent, Some(inner));
+        assert_eq!(graph.node(inner).unwrap().parent, Some(outer));
+        assert_eq!(graph.members(outer), vec![inner, node]);
+    }
+
+    #[test]
+    fn removing_a_container_releases_its_members() {
+        let mut graph = Graph::new();
+        let zone = container(&mut graph, (0.0, 0.0));
+        let node = add(&mut graph, "Node", (100.0, 100.0), &[], &[]);
+        graph.adopt(node);
+
+        graph.remove_node(zone);
+
+        assert_eq!(graph.node(node).unwrap().parent, None);
     }
 }

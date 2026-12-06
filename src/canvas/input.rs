@@ -367,9 +367,20 @@ fn begin_drag(
             graph.bring_to_front(selected);
         }
 
-        let start = state
-            .selection
+        let selected: Vec<NodeId> = state.selection.clone();
+        let mut members: Vec<NodeId> = Vec::new();
+
+        for id in &selected {
+            for member in graph.members(*id) {
+                if !selected.contains(&member) && !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+
+        let start = selected
             .iter()
+            .chain(members.iter())
             .filter_map(|id| graph.node(*id).map(|node| (*id, node.position)))
             .collect();
 
@@ -397,6 +408,11 @@ fn begin_drag(
 }
 
 fn finish_drag(state: &mut CanvasState, graph: &mut Graph, world: (f64, f64), tolerance: f64) {
+    let moved: Vec<NodeId> = match &state.drag {
+        DragMode::MoveNodes { start, .. } => start.iter().map(|(id, _)| *id).collect(),
+        _ => Vec::new(),
+    };
+
     if let DragMode::NewLink { from, .. } = state.drag
         && let Some(port) = graph.port_at(world, tolerance)
     {
@@ -423,6 +439,10 @@ fn finish_drag(state: &mut CanvasState, graph: &mut Graph, world: (f64, f64), to
                 state.selection.push(id);
             }
         }
+    }
+
+    for id in moved {
+        graph.adopt(id);
     }
 
     state.drag = DragMode::None;

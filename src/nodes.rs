@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::graph::{Graph, NodeId, Port};
@@ -13,6 +13,7 @@ pub struct NodeKind {
     pub category: String,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
+    pub container: bool,
     pub help: String,
     pub script: Option<PathBuf>,
 }
@@ -29,6 +30,7 @@ pub struct KindSpec {
     pub category: String,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
+    pub container: bool,
     pub help: String,
     pub script: Option<PathBuf>,
 }
@@ -40,9 +42,38 @@ impl KindSpec {
             category: category.to_owned(),
             inputs: inputs.iter().map(|name| Port::new(*name)).collect(),
             outputs: outputs.iter().map(|name| Port::new(*name)).collect(),
+            container: false,
             help: String::new(),
             script: None,
         }
+    }
+
+    pub fn typed(
+        name: &str,
+        category: &str,
+        inputs: &[(&str, &str)],
+        outputs: &[(&str, &str)],
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            category: category.to_owned(),
+            inputs: inputs
+                .iter()
+                .map(|(name, ty)| Port::typed(*name, *ty))
+                .collect(),
+            outputs: outputs
+                .iter()
+                .map(|(name, ty)| Port::typed(*name, *ty))
+                .collect(),
+            container: false,
+            help: String::new(),
+            script: None,
+        }
+    }
+
+    pub fn as_container(mut self) -> Self {
+        self.container = true;
+        self
     }
 }
 
@@ -77,6 +108,43 @@ impl NodeRegistry {
         registry.register(KindSpec::new("Clamp", "Math", &["value", "low", "high"], &["result"]));
         registry.register(KindSpec::new("Output", "Output", &["value"], &[]));
         registry.register(KindSpec::new("Print", "Output", &["value"], &[]));
+        registry.register(KindSpec::typed("Boolean", "Input", &[], &[("value", "bool")]));
+        registry.register(KindSpec::typed(
+            "Not",
+            "Logic",
+            &[("value", "bool")],
+            &[("result", "bool")],
+        ));
+        registry.register(KindSpec::typed(
+            "And",
+            "Logic",
+            &[("a", "bool"), ("b", "bool")],
+            &[("result", "bool")],
+        ));
+        registry.register(KindSpec::typed(
+            "Or",
+            "Logic",
+            &[("a", "bool"), ("b", "bool")],
+            &[("result", "bool")],
+        ));
+        registry.register(KindSpec::typed(
+            "Compare",
+            "Logic",
+            &[("a", "number"), ("b", "number")],
+            &[("result", "bool"), ("text", "string")],
+        ));
+        registry.register(
+            KindSpec::typed(
+                "If",
+                "Logic",
+                &[("cond", "bool"), ("yes", "any"), ("no", "any")],
+                &[("out", "any")],
+            )
+            .as_container(),
+        );
+        registry.register(
+            KindSpec::typed("Zone", "Logic", &[("run", "bool")], &[("run", "bool")]).as_container(),
+        );
         registry
     }
 
@@ -90,6 +158,7 @@ impl NodeRegistry {
             category: spec.category,
             inputs: spec.inputs,
             outputs: spec.outputs,
+            container: spec.container,
             help: spec.help,
             script: spec.script,
         });
@@ -102,6 +171,7 @@ impl NodeRegistry {
             existing.category = spec.category;
             existing.inputs = spec.inputs;
             existing.outputs = spec.outputs;
+            existing.container = spec.container;
             existing.help = spec.help;
             existing.script = spec.script;
             return existing.id;
@@ -123,6 +193,7 @@ impl NodeRegistry {
                 node.title = kind.name.clone();
                 node.inputs = kind.inputs.clone();
                 node.outputs = kind.outputs.clone();
+                node.container = kind.container;
             }
         }
 
@@ -139,6 +210,23 @@ impl NodeRegistry {
             from.is_some_and(|(_, outputs)| link.from.index < *outputs)
                 && to.is_some_and(|(inputs, _)| link.to.index < *inputs)
         });
+
+        let containers: HashSet<NodeId> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.container)
+            .map(|node| node.id)
+            .collect();
+
+        for node in &mut graph.nodes {
+            let orphan = node
+                .parent
+                .is_some_and(|parent| parent == node.id || !containers.contains(&parent));
+
+            if orphan {
+                node.parent = None;
+            }
+        }
     }
 
     pub fn kind(&self, id: KindId) -> Option<&NodeKind> {
@@ -176,14 +264,25 @@ impl NodeRegistry {
         position: (f64, f64),
     ) -> Option<NodeId> {
         let kind = self.kind(id)?;
+        let size = if kind.container {
+            crate::graph::Node::default_container_size()
+        } else {
+            crate::graph::Node::default_size()
+        };
 
-        Some(graph.add_node(
+        let node = graph.add_node(
             id,
             kind.name.clone(),
             position,
-            crate::graph::Node::default_size(),
+            size,
             &kind.inputs,
             &kind.outputs,
-        ))
+        );
+
+        if let Some(node) = graph.node_mut(node) {
+            node.container = kind.container;
+        }
+
+        Some(node)
     }
 }

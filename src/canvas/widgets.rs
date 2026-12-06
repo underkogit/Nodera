@@ -181,6 +181,9 @@ fn draw_element(
                 theme::TRACK,
             );
         }
+        Element::Toggle { value, .. } => {
+            toggle(painter, transform, rect, *value, false, raster);
+        }
         Element::Row { .. } | Element::Column { .. } => {}
         Element::Unknown { kind } => {
             painter.rect_filled(
@@ -200,6 +203,53 @@ fn draw_element(
                 );
             }
         }
+    }
+}
+
+pub fn toggle(
+    painter: &Painter,
+    transform: &CanvasTransform,
+    rect: Rect,
+    value: bool,
+    hovered: bool,
+    raster: &mut TextRaster,
+) {
+    if rect.height() < 2.0 || rect.width() < 2.0 {
+        return;
+    }
+
+    let radius = rect.height() / 2.0;
+    let track = if value {
+        theme::SWITCH_ON
+    } else if hovered {
+        theme::TRACK_HOVER
+    } else {
+        theme::TRACK
+    };
+
+    painter.rect_filled(rect, radius, track);
+
+    let knob = (radius - transform.length(1.5)).max(1.0);
+    let center = Pos2::new(
+        if value {
+            rect.max.x - radius
+        } else {
+            rect.min.x + radius
+        },
+        rect.center().y,
+    );
+
+    painter.circle_filled(center, knob, theme::SWITCH_KNOB);
+
+    if let Some(style) = transform::text_style(theme::FIELD_SIZE, transform.scale) {
+        style.paint(
+            painter,
+            raster,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            if value { "true" } else { "false" },
+            if value { theme::TEXT } else { theme::TEXT_DIM },
+        );
     }
 }
 

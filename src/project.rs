@@ -136,6 +136,10 @@ pub fn paste(
             .insert(field.key.clone(), field.value.clone());
     }
 
+    for id in placed.values() {
+        graph.adopt(*id);
+    }
+
     Ok(placed.into_values().collect())
 }
 

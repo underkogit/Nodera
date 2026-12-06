@@ -71,6 +71,10 @@ pub enum Element {
         value: String,
         options: Vec<String>,
     },
+    Toggle {
+        key: String,
+        value: bool,
+    },
     Unknown {
         kind: String,
     },
@@ -89,7 +93,8 @@ impl Element {
             Self::TextInput { .. }
             | Self::NumberInput { .. }
             | Self::FileInput { .. }
-            | Self::Select { .. } => INPUT_HEIGHT,
+            | Self::Select { .. }
+            | Self::Toggle { .. } => INPUT_HEIGHT,
             Self::Unknown { .. } => UNKNOWN_HEIGHT,
         }
     }
@@ -190,6 +195,10 @@ fn from_table(table: &Table) -> Element {
             value: text_of(table, "value"),
             options: options(table),
         },
+        "toggle" => Element::Toggle {
+            key: string(table, "key").unwrap_or_default(),
+            value: flag(table, "value"),
+        },
         other => Element::Unknown {
             kind: other.to_owned(),
         },
@@ -263,6 +272,16 @@ fn number(table: &Table, key: &str) -> Option<f64> {
 
 fn string(table: &Table, key: &str) -> Option<String> {
     table.get::<Option<String>>(key).ok().flatten()
+}
+
+fn flag(table: &Table, key: &str) -> bool {
+    match table.get::<Option<LuaValue>>(key).ok().flatten() {
+        Some(LuaValue::Boolean(value)) => value,
+        Some(LuaValue::Integer(value)) => value != 0,
+        Some(LuaValue::Number(value)) => value != 0.0,
+        Some(LuaValue::String(value)) => value.to_string_lossy() == "true",
+        _ => false,
+    }
 }
 
 fn text_of(table: &Table, key: &str) -> String {
@@ -508,6 +527,38 @@ mod tests {
                 key: "mode".to_owned(),
                 value: String::new(),
                 options: vec!["open".to_owned(), "save".to_owned()],
+            }
+        );
+        assert_eq!(elements[0].height(), INPUT_HEIGHT);
+    }
+
+    #[test]
+    fn a_toggle_keeps_its_key_and_state() {
+        let elements = list(
+            r#"{ { type = "toggle", key = "value", value = true },
+                 { type = "toggle", key = "word", value = "true" },
+                 { type = "toggle", key = "off" } }"#,
+        );
+
+        assert_eq!(
+            elements[0],
+            Element::Toggle {
+                key: "value".to_owned(),
+                value: true,
+            }
+        );
+        assert_eq!(
+            elements[1],
+            Element::Toggle {
+                key: "word".to_owned(),
+                value: true,
+            }
+        );
+        assert_eq!(
+            elements[2],
+            Element::Toggle {
+                key: "off".to_owned(),
+                value: false,
             }
         );
         assert_eq!(elements[0].height(), INPUT_HEIGHT);

@@ -24,6 +24,20 @@ pub fn render_graph(
     textures: &mut Textures,
     raster: &mut TextRaster,
 ) {
+    let mut visible: Vec<&crate::graph::Node> = graph
+        .nodes
+        .iter()
+        .filter(|node| transform.bounds_rect(node.bounds()).intersects(transform.rect))
+        .collect();
+
+    visible.sort_by_key(|node| graph.depth(node.id));
+
+    for node in &visible {
+        if node.container {
+            draw_container_body(painter, transform, node, engine);
+        }
+    }
+
     for (index, link) in graph.links.iter().enumerate() {
         let Some((from, to)) = graph.link_endpoints(link) else {
             continue;
@@ -62,12 +76,6 @@ pub fn render_graph(
             2.0,
         );
     }
-
-    let visible: Vec<&crate::graph::Node> = graph
-        .nodes
-        .iter()
-        .filter(|node| transform.bounds_rect(node.bounds()).intersects(transform.rect))
-        .collect();
 
     for node in visible {
         draw_node(
@@ -185,6 +193,26 @@ fn draw_link(painter: &Painter, points: [Pos2; 4], color: Color32, width: f32) {
     ));
 }
 
+fn draw_container_body(
+    painter: &Painter,
+    transform: &CanvasTransform,
+    node: &crate::graph::Node,
+    engine: &LuauEngine,
+) {
+    let rect = transform.bounds_rect(node.bounds());
+    let radius = theme::NODE_RADIUS * transform.scale;
+
+    painter.rect_filled(
+        rect,
+        radius,
+        if engine.flag(node.id) == Some(false) {
+            theme::CONTAINER_OFF_FILL
+        } else {
+            theme::CONTAINER_FILL
+        },
+    );
+}
+
 fn draw_node(
     painter: &Painter,
     transform: &CanvasTransform,
@@ -197,6 +225,7 @@ fn draw_node(
 ) {
     let rect = transform.bounds_rect(node.bounds());
     let radius = theme::NODE_RADIUS * transform.scale;
+    let skipped = engine.is_skipped(node.id);
     let header = Rect::from_min_max(
         rect.min,
         Pos2::new(
@@ -205,19 +234,38 @@ fn draw_node(
         ),
     );
 
-    painter.rect_filled(rect, radius, theme::NODE_FILL);
+    let gate = if node.container {
+        engine.flag(node.id)
+    } else {
+        None
+    };
 
-    widgets::draw(painter, transform, node, engine.elements(node.id), textures, raster);
+    if !node.container {
+        painter.rect_filled(rect, radius, theme::NODE_FILL);
+        widgets::draw(painter, transform, node, engine.elements(node.id), textures, raster);
+    }
+
+    let header_fill = if node.container {
+        theme::CONTAINER_HEADER
+    } else {
+        theme::NODE_HEADER
+    };
 
     painter.rect_filled(
         header,
         radius,
         if selected {
-            theme::NODE_HEADER.linear_multiply(theme::NODE_HEADER_BOOST)
+            header_fill.linear_multiply(theme::NODE_HEADER_BOOST)
         } else {
-            theme::NODE_HEADER
+            header_fill
         },
     );
+
+    let stroke = if node.container {
+        theme::CONTAINER_STROKE
+    } else {
+        theme::NODE_STROKE
+    };
 
     painter.rect_stroke(
         rect,
@@ -228,14 +276,32 @@ fn draw_node(
             } else {
                 theme::NODE_STROKE_WIDTH
             },
-            if selected {
-                theme::NODE_SELECTED
-            } else {
-                theme::NODE_STROKE
-            },
+            if selected { theme::NODE_SELECTED } else { stroke },
         ),
         StrokeKind::Inside,
     );
+
+    if node.container {
+        painter.rect_stroke(
+            rect.shrink(transform.length(crate::graph::Node::CONTAINER_GRIP)),
+            radius,
+            Stroke::new(theme::NODE_STROKE_WIDTH, theme::CONTAINER_GRIP),
+            StrokeKind::Inside,
+        );
+
+        painter.circle_filled(
+            Pos2::new(
+                rect.min.x + transform.length(theme::TITLE_INSET + theme::HELP_SIZE * 0.5),
+                header.center().y,
+            ),
+            transform.length(theme::HELP_SIZE * 0.3),
+            match gate {
+                Some(true) => theme::ZONE_ON,
+                Some(false) => theme::ZONE_OFF,
+                None => theme::TEXT_DIM,
+            },
+        );
+    }
 
     let inset = transform.length(theme::TITLE_INSET);
     let duration = engine.duration(node.id).and_then(|ms| {
@@ -260,13 +326,21 @@ fn draw_node(
             .intersect(painter.clip_rect());
 
         if clip.width() > 1.0 {
+            let left = rect.min.x
+                + inset
+                + if node.container {
+                    transform.length(theme::HELP_SIZE)
+                } else {
+                    0.0
+                };
+
             style.paint(
                 &painter.with_clip_rect(clip),
                 raster,
-                Pos2::new(rect.min.x + inset, header.center().y),
+                Pos2::new(left, header.center().y),
                 Align2::LEFT_CENTER,
                 &node.title,
-                theme::TEXT,
+                if skipped { theme::TEXT_DIM } else { theme::TEXT },
             );
         }
     }
@@ -364,6 +438,10 @@ fn draw_node(
                 }
             }
         }
+    }
+
+    if skipped {
+        painter.rect_filled(rect, radius, theme::SKIPPED);
     }
 }
 

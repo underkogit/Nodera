@@ -62,6 +62,7 @@ impl LuauEngine {
             category,
             inputs,
             outputs,
+            container: field::<bool>(&table, "container")?.unwrap_or(false),
             help: field::<String>(&table, "help")?.unwrap_or_default(),
             script: Some(path.to_path_buf()),
         };

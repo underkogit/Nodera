@@ -30,6 +30,16 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
 pub const BODY_FILL: Color32 = Color32::from_rgb(26, 26, 30);
 pub const TRACK: Color32 = Color32::from_rgb(48, 48, 56);
 pub const TRACK_HOVER: Color32 = Color32::from_rgb(62, 62, 72);
+pub const SWITCH_ON: Color32 = Color32::from_rgb(56, 98, 152);
+pub const SWITCH_KNOB: Color32 = Color32::from_rgb(238, 238, 244);
+pub const CONTAINER_FILL: Color32 = Color32::from_rgba_premultiplied(17, 17, 21, 130);
+pub const CONTAINER_OFF_FILL: Color32 = Color32::from_rgba_premultiplied(9, 9, 12, 155);
+pub const ZONE_ON: Color32 = Color32::from_rgb(120, 200, 160);
+pub const ZONE_OFF: Color32 = Color32::from_rgb(190, 118, 108);
+pub const CONTAINER_HEADER: Color32 = Color32::from_rgba_premultiplied(48, 50, 63, 235);
+pub const CONTAINER_STROKE: Color32 = Color32::from_rgba_premultiplied(83, 85, 100, 220);
+pub const CONTAINER_GRIP: Color32 = Color32::from_rgba_premultiplied(19, 24, 31, 40);
+pub const SKIPPED: Color32 = Color32::from_rgba_premultiplied(7, 7, 9, 140);
 pub const BAR: Color32 = Color32::from_rgb(120, 170, 255);
 
 pub const HELP_SIZE: f64 = 14.0;

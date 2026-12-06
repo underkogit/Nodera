@@ -49,6 +49,7 @@ pub struct Field {
     pub default: String,
     pub options: Vec<String>,
     pub numeric: bool,
+    pub toggle: bool,
 }
 
 pub struct CVanvas {
@@ -214,21 +215,31 @@ impl CVanvas {
 
         for node in &self.graph.nodes {
             for item in widgets::layout(node, self.engine.elements(node.id), transform) {
-                let (key, default, options, mode, numeric) = match item.element {
+                let (key, default, options, mode, numeric, toggle) = match item.element {
                     crate::elements::Element::TextInput { key, value } => {
-                        (key, value, Vec::new(), None, false)
+                        (key.clone(), value.clone(), Vec::new(), None, false, false)
                     }
                     crate::elements::Element::NumberInput { key, value } => {
-                        (key, value, Vec::new(), None, true)
+                        (key.clone(), value.clone(), Vec::new(), None, true, false)
                     }
                     crate::elements::Element::FileInput { key, value, mode } => {
-                        (key, value, Vec::new(), Some(*mode), false)
+                        (key.clone(), value.clone(), Vec::new(), Some(*mode), false, false)
                     }
                     crate::elements::Element::Select {
                         key,
                         value,
                         options,
-                    } => (key, value, options.clone(), None, false),
+                    } => (
+                        key.clone(),
+                        value.clone(),
+                        options.clone(),
+                        None,
+                        false,
+                        false,
+                    ),
+                    crate::elements::Element::Toggle { key, value } => {
+                        (key.clone(), value.to_string(), Vec::new(), None, false, true)
+                    }
                     _ => continue,
                 };
 
@@ -238,12 +249,13 @@ impl CVanvas {
 
                 placed.push(Field {
                     node: node.id,
-                    key: key.clone(),
+                    key,
                     rect: item.rect,
                     mode,
-                    default: default.clone(),
+                    default,
                     options,
                     numeric,
+                    toggle,
                 });
             }
         }
@@ -260,12 +272,40 @@ impl CVanvas {
             .collect();
 
         for field in edits {
+            if field.toggle {
+                self.toggle_field(ui, transform, &field);
+                continue;
+            }
+
             if !field.options.is_empty() {
                 self.select_field(ui, transform, &field);
                 continue;
             }
 
             self.input_field(ui, transform, &field);
+        }
+    }
+
+    fn toggle_field(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform, field: &Field) {
+        let rect = field.rect;
+        let response = ui.allocate_rect(rect, Sense::click());
+        let value = self
+            .engine
+            .field(field.node, &field.key)
+            .map_or(field.default == "true", |text| text == "true");
+
+        widgets::toggle(
+            &ui.painter_at(rect),
+            transform,
+            rect,
+            value,
+            response.hovered(),
+            &mut self.text_raster,
+        );
+
+        if response.clicked() {
+            self.engine
+                .set_field(field.node, &field.key, (!value).to_string());
         }
     }
 
@@ -653,7 +693,7 @@ impl CVanvas {
             };
 
             let spec = self.registry.kind(kind).expect("kind by id");
-            graph.restore_node(
+            let id = graph.restore_node(
                 node.id,
                 kind,
                 spec.name.clone(),
@@ -662,12 +702,19 @@ impl CVanvas {
                 &spec.inputs,
                 &spec.outputs,
             );
+
+            if let Some(created) = graph.node_mut(id) {
+                created.container = spec.container;
+            }
+
             restored += 1;
         }
 
         for link in &project.links {
             graph.link(link.from, link.from_index, link.to, link.to_index);
         }
+
+        graph.adopt_all();
 
         self.graph = graph;
         self.state.selection.clear();
@@ -2619,5 +2666,362 @@ mod tests {
             "settled_frame_cost: {:.2} ms avg at 100%",
             settled.elapsed().as_secs_f64() * 1000.0 / 20.0
         );
+    }
+
+    fn instantiate(canvas: &mut CVanvas, name: &str, at: (f64, f64)) -> NodeId {
+        let kind = canvas.registry.id_of(name).unwrap_or_else(|| panic!("{name}"));
+        canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, at)
+            .unwrap_or_else(|| panic!("{name}"))
+    }
+
+    fn centre_of(canvas: &CVanvas, id: NodeId) -> (f64, f64) {
+        let (min_x, min_y, max_x, max_y) = canvas.graph.node(id).expect("node").bounds();
+        ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+    }
+
+    #[test]
+    fn clicking_a_toggle_flips_the_value() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let flag = instantiate(&mut canvas, "Boolean", (-400.0, -300.0));
+
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let field = canvas
+            .field_placements(&transform)
+            .into_iter()
+            .find(|field| field.node == flag)
+            .expect("toggle field");
+
+        assert!(field.toggle);
+
+        click(
+            &mut canvas,
+            &ctx,
+            field.rect.center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(canvas.engine.field(flag, "value"), Some("true"));
+
+        click(
+            &mut canvas,
+            &ctx,
+            field.rect.center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(canvas.engine.field(flag, "value"), Some("false"));
+    }
+
+    #[test]
+    fn dropping_a_node_inside_a_zone_makes_it_a_member() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-400.0, -200.0));
+        let node = instantiate(&mut canvas, "Add", (200.0, 100.0));
+
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let from = transform.to_screen(centre_of(&canvas, node).0, centre_of(&canvas, node).1);
+        let to = transform.to_screen(-250.0, -100.0);
+
+        drag(&mut canvas, &ctx, from, to);
+
+        assert_eq!(canvas.graph.node(node).unwrap().parent, Some(zone));
+    }
+
+    #[test]
+    fn a_zone_keeps_its_members_through_a_round_trip() {
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-400.0, -200.0));
+        let node = instantiate(&mut canvas, "Add", (-300.0, -150.0));
+        canvas.graph.adopt(node);
+
+        assert_eq!(canvas.graph.node(node).unwrap().parent, Some(zone));
+
+        let text = canvas.snapshot();
+        canvas.close();
+        canvas.restore(&text);
+
+        assert!(canvas.graph.node(node).unwrap().parent == Some(zone));
+        assert!(canvas.graph.node(zone).unwrap().container);
+    }
+
+    #[test]
+    fn a_closed_zone_paints_the_nodes_inside_it_as_skipped() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-400.0, -200.0));
+        let flag = instantiate(&mut canvas, "Boolean", (-400.0, 200.0));
+        let node = instantiate(&mut canvas, "Add", (-300.0, -150.0));
+
+        assert!(canvas.graph.link(flag, 0, zone, 0));
+        canvas.engine.set_field(flag, "value", "false");
+        canvas.graph.adopt(node);
+
+        canvas.play();
+        assert!(canvas.engine.is_skipped(node));
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let (x, y) = centre_of(&canvas, node);
+        let centre = transform.to_screen(x, y);
+
+        let dimmed = output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => rect.fill == theme::SKIPPED && rect.rect.contains(centre),
+            _ => false,
+        });
+
+        assert!(dimmed, "the node inside a closed zone must be dimmed");
+
+        let zone_centre = {
+            let (x, y) = centre_of(&canvas, zone);
+            transform.to_screen(x, y)
+        };
+
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Rect(rect)
+                if rect.fill == theme::CONTAINER_OFF_FILL && rect.rect.contains(zone_centre)
+        )));
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Circle(circle) if circle.fill == theme::ZONE_OFF
+        )));
+    }
+
+    #[test]
+    fn a_compare_and_an_if_pick_the_value() {
+        let mut canvas = CVanvas::new();
+
+        let seven = instantiate(&mut canvas, "Number", (-600.0, 200.0));
+        let three = instantiate(&mut canvas, "Number", (-600.0, 0.0));
+        let compare = instantiate(&mut canvas, "Compare", (-350.0, 100.0));
+        let yes = instantiate(&mut canvas, "Number", (-600.0, -300.0));
+        let no = instantiate(&mut canvas, "Number", (-600.0, -450.0));
+        let pick = instantiate(&mut canvas, "If", (-150.0, -100.0));
+
+        canvas.engine.set_field(seven, "value", "7");
+        canvas.engine.set_field(three, "value", "3");
+        canvas.engine.set_field(compare, "op", ">");
+        canvas.engine.set_field(yes, "value", "10");
+        canvas.engine.set_field(no, "value", "20");
+
+        assert!(canvas.graph.link(seven, 0, compare, 0));
+        assert!(canvas.graph.link(three, 0, compare, 1));
+        assert!(canvas.graph.link(compare, 0, pick, 0));
+        assert!(canvas.graph.link(yes, 0, pick, 1));
+        assert!(canvas.graph.link(no, 0, pick, 2));
+
+        canvas.play();
+        assert_eq!(canvas.engine.lines(pick)[0].1, Value::Number(10.0));
+
+        canvas.engine.set_field(compare, "op", "<");
+        canvas.play();
+        assert_eq!(canvas.engine.lines(pick)[0].1, Value::Number(20.0));
+    }
+
+    #[test]
+    fn a_zone_paints_its_status_marker_before_the_title() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-300.0, -100.0));
+        canvas.play();
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let rect = transform.bounds_rect(canvas.graph.node(zone).unwrap().bounds());
+        let header = egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(
+                rect.max.x,
+                rect.min.y + transform.length(crate::graph::Node::HEADER_HEIGHT),
+            ),
+        );
+
+        let marker = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) if header.contains(circle.center) => Some(*circle),
+                _ => None,
+            })
+            .expect("status marker");
+
+        let title = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if header.contains(text.pos) => Some(text.pos),
+                _ => None,
+            })
+            .expect("title");
+
+        assert_eq!(marker.fill, theme::ZONE_ON);
+        assert!(marker.center.x + marker.radius <= title.x);
+    }
+
+    #[test]
+    fn a_zone_is_painted_under_the_nodes_it_holds() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-400.0, -200.0));
+        let node = instantiate(&mut canvas, "Add", (-300.0, -150.0));
+        canvas.graph.adopt(node);
+        canvas.play();
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let fill_of = |id: NodeId, color: egui::Color32| {
+            let (x, y) = centre_of(&canvas, id);
+            let centre = transform.to_screen(x, y);
+
+            output.shapes.iter().position(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == color && rect.rect.contains(centre),
+                _ => false,
+            })
+        };
+
+        let zone_at = fill_of(zone, theme::CONTAINER_FILL).expect("zone fill");
+        let node_at = fill_of(node, theme::NODE_FILL).expect("node fill");
+
+        assert!(zone_at < node_at);
+    }
+
+    #[test]
+    fn dragging_a_zone_carries_the_nodes_inside_it() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let zone = instantiate(&mut canvas, "Zone", (-400.0, -280.0));
+        let node = instantiate(&mut canvas, "Add", (-300.0, -220.0));
+        canvas.graph.adopt(node);
+
+        let before = canvas.graph.node(node).unwrap().position;
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let (min_x, _, max_x, max_y) = canvas.graph.node(zone).unwrap().bounds();
+        let grab = max_y - crate::graph::Node::HEADER_HEIGHT * 0.5;
+        let from = transform.to_screen((min_x + max_x) * 0.5, grab);
+        let to = from + egui::vec2(80.0, 0.0);
+
+        drag(&mut canvas, &ctx, from, to);
+
+        let after = canvas.graph.node(node).unwrap().position;
+        assert!((after.0 - (before.0 + 80.0)).abs() < 0.5);
+        assert_eq!(canvas.graph.node(node).unwrap().parent, Some(zone));
+    }
+
+    #[test]
+    fn selecting_an_area_keeps_the_nodes_inside_it_on_top() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let area = instantiate(&mut canvas, "If", (-400.0, -200.0));
+        let inner = instantiate(&mut canvas, "Zone", (-320.0, -160.0));
+        let node = instantiate(&mut canvas, "Add", (-290.0, -150.0));
+
+        canvas.graph.node_mut(inner).unwrap().resize((200.0, 120.0));
+
+        canvas.graph.adopt(inner);
+        canvas.graph.adopt(node);
+
+        assert_eq!(canvas.graph.node(inner).unwrap().parent, Some(area));
+        assert_eq!(canvas.graph.node(node).unwrap().parent, Some(inner));
+
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let (min_x, min_y, _, _) = canvas.graph.node(area).unwrap().bounds();
+        let header = transform.to_screen(min_x + 120.0, min_y + 4.0);
+        click(&mut canvas, &ctx, header, egui::PointerButton::Primary);
+
+        assert!(canvas.state.is_selected(area));
+        assert_eq!(canvas.graph.nodes.last().map(|node| node.id), Some(area));
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+
+        let body_of = |id: NodeId, fill: egui::Color32| {
+            let at = transform
+                .bounds_rect(canvas.graph.node(id).unwrap().bounds())
+                .min;
+
+            output.shapes.iter().position(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == fill && rect.rect.min.distance(at) < 1.0,
+                _ => false,
+            })
+        };
+
+        let area_at = body_of(area, theme::CONTAINER_FILL).expect("area body");
+        let inner_at = body_of(inner, theme::CONTAINER_FILL).expect("inner body");
+        let node_at = body_of(node, theme::NODE_FILL).expect("node fill");
+
+        assert!(area_at < inner_at, "the area covers the area inside it");
+        assert!(inner_at < node_at, "the inner area covers its nodes");
+    }
+
+    #[test]
+    fn a_link_inside_an_area_is_painted_above_its_body() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let area = instantiate(&mut canvas, "Zone", (-400.0, -200.0));
+        let from = instantiate(&mut canvas, "Add", (-360.0, -140.0));
+        let to = instantiate(&mut canvas, "Multiply", (-140.0, -140.0));
+
+        canvas.graph.adopt(from);
+        canvas.graph.adopt(to);
+        assert!(canvas.graph.link(from, 0, to, 0));
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+
+        let link = canvas
+            .graph
+            .links
+            .iter()
+            .find(|link| link.from.node == from)
+            .expect("link");
+        let (start, end) = canvas.graph.link_endpoints(link).expect("endpoints");
+        let anchor = transform.to_screen(start.0, start.1);
+        let middle = transform.to_screen((start.0 + end.0) * 0.5, (start.1 + end.1) * 0.5);
+
+        let body = output.shapes.iter().position(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => {
+                rect.fill == theme::CONTAINER_FILL && rect.rect.contains(middle)
+            }
+            _ => false,
+        });
+        let wire = output.shapes.iter().position(|clipped| match &clipped.shape {
+            egui::Shape::CubicBezier(bezier) => {
+                bezier.points[0].distance(anchor) < 0.5
+                    && Rect::from_points(&bezier.points).contains(middle)
+            }
+            _ => false,
+        });
+
+        assert!(canvas.graph.node(area).unwrap().container);
+        assert!(body.is_some(), "area body");
+        assert!(wire.is_some(), "wire inside the area");
+        assert!(body.unwrap() < wire.unwrap(), "the area body covers the wire");
+    }
+
+    #[test]
+    fn an_if_area_gates_the_nodes_dropped_inside_it() {
+        let mut canvas = CVanvas::new();
+        let area = instantiate(&mut canvas, "If", (-600.0, -340.0));
+        let flag = instantiate(&mut canvas, "Boolean", (-1000.0, -320.0));
+        let node = instantiate(&mut canvas, "Add", (-560.0, -290.0));
+
+        assert!(canvas.graph.node(area).unwrap().container);
+        assert!(canvas.graph.link(flag, 0, area, 0));
+
+        canvas.graph.adopt(node);
+        assert_eq!(canvas.graph.node(node).unwrap().parent, Some(area));
+
+        canvas.engine.set_field(flag, "value", "true");
+        canvas.play();
+        assert!(!canvas.engine.is_skipped(node));
+        assert_eq!(canvas.engine.flag(area), Some(true));
+
+        canvas.engine.set_field(flag, "value", "false");
+        canvas.play();
+        assert!(canvas.engine.is_skipped(node));
+        assert_eq!(canvas.engine.flag(area), Some(false));
     }
 }
