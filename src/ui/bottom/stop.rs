@@ -1,10 +1,7 @@
 use rust_i18n::t;
 
-use crate::app::NoderaApp;
 use crate::ui::widgets;
 
-pub fn button(app: &mut NoderaApp, ui: &mut egui::Ui) {
-    if widgets::button(ui, &t!("transport.stop")).clicked() {
-        app.canvas.stop();
-    }
+pub fn button(ui: &mut egui::Ui) -> egui::Response {
+    widgets::button(ui, &t!("transport.stop"))
 }

@@ -264,6 +264,7 @@ impl NoderaApp {
 
             egui::Panel::bottom("transport")
                 .resizable(false)
+                .frame(egui::Frame::default())
                 .show(ui, |ui| ui::bottom::bar(self, ui));
 
             egui::CentralPanel::default()
