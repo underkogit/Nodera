@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use crate::composite::Composite;
 use crate::graph::{Graph, NodeId, Port};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, PartialOrd, Ord)]
@@ -16,6 +18,7 @@ pub struct NodeKind {
     pub container: bool,
     pub help: String,
     pub script: Option<PathBuf>,
+    pub composite: Option<Rc<Composite>>,
 }
 
 impl NodeKind {
@@ -33,6 +36,7 @@ pub struct KindSpec {
     pub container: bool,
     pub help: String,
     pub script: Option<PathBuf>,
+    pub composite: Option<Rc<Composite>>,
 }
 
 impl KindSpec {
@@ -45,6 +49,7 @@ impl KindSpec {
             container: false,
             help: String::new(),
             script: None,
+            composite: None,
         }
     }
 
@@ -68,6 +73,7 @@ impl KindSpec {
             container: false,
             help: String::new(),
             script: None,
+            composite: None,
         }
     }
 
@@ -161,6 +167,7 @@ impl NodeRegistry {
             container: spec.container,
             help: spec.help,
             script: spec.script,
+            composite: spec.composite,
         });
 
         id
@@ -174,6 +181,7 @@ impl NodeRegistry {
             existing.container = spec.container;
             existing.help = spec.help;
             existing.script = spec.script;
+            existing.composite = spec.composite;
             return existing.id;
         }
 

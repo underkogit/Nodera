@@ -115,13 +115,21 @@ fn ports(table: &Table, key: &str) -> Result<Vec<Port>, String> {
 const MAX_DEPTH: u8 = 8;
 
 pub(super) fn script_files(root: &Path) -> Vec<PathBuf> {
+    files_with(root, "luau")
+}
+
+pub(super) fn composite_files(root: &Path) -> Vec<PathBuf> {
+    files_with(root, crate::composite::EXTENSION)
+}
+
+fn files_with(root: &Path, extension: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect(root, 0, &mut files);
+    collect(root, 0, extension, &mut files);
     files.sort();
     files
 }
 
-fn collect(dir: &Path, depth: u8, files: &mut Vec<PathBuf>) {
+fn collect(dir: &Path, depth: u8, extension: &str, files: &mut Vec<PathBuf>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -132,8 +140,8 @@ fn collect(dir: &Path, depth: u8, files: &mut Vec<PathBuf>) {
 
     for path in entries.flatten().map(|entry| entry.path()) {
         if path.is_dir() {
-            collect(&path, depth + 1, files);
-        } else if path.extension().is_some_and(|extension| extension == "luau") {
+            collect(&path, depth + 1, extension, files);
+        } else if path.extension().is_some_and(|found| found == extension) {
             files.push(absolute(path));
         }
     }

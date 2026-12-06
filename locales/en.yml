@@ -39,6 +39,7 @@ canvas:
   copy: "Copy %{count} node(s)"
   cut: "Cut %{count} node(s)"
   paste: Paste
+  group: "Group %{count} node(s) into a node…"
   choose_file: Choose file
   choose_target: Choose target
 palette:
@@ -50,7 +51,11 @@ dialog:
   project_filter: Nodera project
   open_project: Open project
   save_project: Save project
+  node_filter: Nodera node
+  save_node: Save as node
   source_filter: All files
+node:
+  group_help: "Grouped nodes: %{list}"
 error:
   path_empty: empty path
   file_not_found: "file not found: %{path}"
@@ -61,6 +66,8 @@ error:
   file_too_big: "%{path}: file is larger than 8 MB"
   field: "field %{key}: %{error}"
   clipboard_empty: nothing to paste
+  group_type: "group node: unknown node type %{name}"
+  group_depth: "group %{name}: nesting is too deep"
 message:
   project_saved: "project saved: %{path}"
   project_opened: project opened
@@ -76,3 +83,4 @@ message:
   cut: "cut %{count} node(s)"
   pasted: "pasted %{count} node(s)"
   paste_empty: clipboard is empty
+  node_saved: "node %{name} saved: %{path}"

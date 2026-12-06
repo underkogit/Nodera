@@ -18,6 +18,7 @@ pub enum MenuAction {
     Copy,
     Cut,
     Paste,
+    Group,
 }
 
 pub fn handle_interaction(
@@ -243,6 +244,15 @@ fn node_menu(
 
             if !targets.is_empty() {
                 ui.separator();
+
+                if ui
+                    .button(t!("canvas.group", count = targets.len()))
+                    .clicked()
+                {
+                    state.selection = targets.clone();
+                    action = Some(MenuAction::Group);
+                    ui.close();
+                }
             }
 
             if let (Some(id), Some(title)) = (subject, subject_title) {

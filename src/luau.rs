@@ -18,12 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState};
 
+use crate::composite::{self, Composite};
 use crate::elements::{self, Element};
 use crate::graph::{Graph, NodeId};
 use crate::nodes::NodeRegistry;
 
 use graph::{evaluation_order, outputs_from};
-use script::{Stamp, Script, file_stem, script_files};
+use script::{Stamp, Script, composite_files, file_stem, script_files};
 
 pub use bytes::Bytes;
 pub use value::Value;
@@ -35,6 +36,8 @@ const SCRIPT_BUDGET_MS: u64 = 50;
 const MAX_MESSAGES: usize = 4;
 const MAX_LOGS: usize = 500;
 const MAX_READ: u64 = 8 * 1024 * 1024;
+const MAX_NESTING: u8 = 8;
+const SCOPE_STEP: u64 = 1 << 32;
 
 struct Message {
     text: String,
@@ -57,6 +60,7 @@ pub struct LuauEngine {
     lines: HashMap<NodeId, Vec<(String, Value)>>,
     elements: HashMap<NodeId, Vec<Element>>,
     fields: HashMap<NodeId, BTreeMap<String, String>>,
+    scoped_fields: HashMap<NodeId, BTreeMap<String, String>>,
     durations: HashMap<NodeId, f64>,
     messages: Vec<Message>,
     skipped: HashSet<NodeId>,
@@ -69,6 +73,8 @@ pub struct LuauEngine {
     revision: u64,
     last_ui_stamp: Option<u64>,
     ui_calls: u64,
+    next_base: u64,
+    nesting: u8,
 }
 
 impl LuauEngine {
@@ -99,6 +105,7 @@ impl LuauEngine {
             lines: HashMap::new(),
             elements: HashMap::new(),
             fields: HashMap::new(),
+            scoped_fields: HashMap::new(),
             durations: HashMap::new(),
             messages: Vec::new(),
             skipped: HashSet::new(),
@@ -111,6 +118,8 @@ impl LuauEngine {
             revision: 0,
             last_ui_stamp: None,
             ui_calls: 0,
+            next_base: SCOPE_STEP,
+            nesting: 0,
         };
 
         if let Err(error) = api::install(&engine.lua, &logs, &engine.clock) {
@@ -212,6 +221,9 @@ impl LuauEngine {
         self.skipped.clear();
         self.gates.clear();
         self.messages.clear();
+        self.scoped_fields.clear();
+        self.next_base = SCOPE_STEP;
+        self.nesting = 0;
         self.last_eval = None;
         self.last_ui = None;
         self.revision = self.revision.wrapping_add(1);
@@ -243,6 +255,29 @@ impl LuauEngine {
                     let name = spec.name.clone();
                     registry.register_or_update(spec);
                     self.scripts.insert(name, script);
+                    changed = true;
+                    loaded += 1;
+                }
+                Err(error) => {
+                    self.fail(format!("{error}"));
+                }
+            }
+        }
+
+        for path in composite_files(&self.root) {
+            let Some(stamp) = Stamp::read(&path) else {
+                continue;
+            };
+
+            if self.stamps.get(&path) == Some(&stamp) {
+                continue;
+            }
+
+            self.stamps.insert(path.clone(), stamp);
+
+            match composite::load(&path) {
+                Ok(composite) => {
+                    registry.register_or_update(composite::spec(composite));
                     changed = true;
                     loaded += 1;
                 }
@@ -342,21 +377,87 @@ impl LuauEngine {
 
         let started = Instant::now();
         let inputs = self.gather_inputs(graph, node);
-        let (init, evaluate, ui) = self.callbacks(registry, node);
+        let composite = registry.kind(node.kind).and_then(|kind| kind.composite.clone());
 
-        if node.container {
-            self.gates.insert(id, run_of(&inputs));
-        }
+        let outputs = if let Some(composite) = composite {
+            self.run_composite(&composite, registry, &inputs)
+        } else {
+            let (init, evaluate, ui) = self.callbacks(registry, node);
 
-        let outputs = match evaluate {
-            Some(function) => self.call_node(id, function, init, node, &inputs),
-            None => inputs.clone(),
+            if node.container {
+                self.gates.insert(id, run_of(&inputs));
+            }
+
+            let outputs = match evaluate {
+                Some(function) => self.call_node(id, function, init, node, &inputs),
+                None => inputs.clone(),
+            };
+
+            self.call_ui(id, ui, node, &inputs);
+            outputs
         };
 
-        self.call_ui(id, ui, node, &inputs);
         self.store(id, node, inputs, outputs);
         self.durations
             .insert(id, started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn run_composite(
+        &mut self,
+        composite: &Composite,
+        registry: &NodeRegistry,
+        inputs: &[Value],
+    ) -> Vec<Value> {
+        if self.nesting >= MAX_NESTING {
+            self.fail(
+                rust_i18n::t!("error.group_depth", name = composite.name.as_str()).to_string(),
+            );
+            return vec![Value::Nil; composite.outputs.len()];
+        }
+
+        let base = self.next_base;
+        self.next_base += SCOPE_STEP;
+
+        let scope = match composite::scope(composite, registry, base) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.fail(error);
+                return vec![Value::Nil; composite.outputs.len()];
+            }
+        };
+
+        self.scoped_fields.extend(scope.fields.iter().map(|(id, values)| (*id, values.clone())));
+
+        for (index, param) in scope.ins.iter().enumerate() {
+            let value = inputs.get(index).cloned().unwrap_or(Value::Nil);
+            self.outputs.insert(*param, vec![value]);
+            self.skipped.remove(param);
+        }
+
+        self.nesting += 1;
+
+        for id in evaluation_order(&scope.graph) {
+            if scope.ins.contains(&id) {
+                continue;
+            }
+
+            self.evaluate_node(&scope.graph, registry, id);
+        }
+
+        self.nesting -= 1;
+
+        scope
+            .outs
+            .iter()
+            .map(|id| {
+                scope
+                    .graph
+                    .node(*id)
+                    .map(|node| self.gather_inputs(&scope.graph, node))
+                    .and_then(|values| values.into_iter().next())
+                    .unwrap_or(Value::Nil)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -572,7 +673,11 @@ impl LuauEngine {
             }
         };
 
-        let values = self.fields.get(&id).cloned();
+        let values = self
+            .scoped_fields
+            .get(&id)
+            .or_else(|| self.fields.get(&id))
+            .cloned();
 
         if let Some(values) = values {
             for (key, value) in &values {

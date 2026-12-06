@@ -9,6 +9,8 @@ use crate::nodes::NodeRegistry;
 
 pub const EXTENSION: &str = "nodera";
 pub const HEADER: &str = "nodera|1";
+pub const NODE_HEADER: &str = "nodera-node|1";
+pub const ATTRS: [&str; 3] = ["name", "category", "help"];
 
 pub type Fields = HashMap<NodeId, BTreeMap<String, String>>;
 
@@ -37,6 +39,7 @@ pub struct SavedField {
 
 #[derive(Debug)]
 pub struct Project {
+    pub attrs: Vec<(String, String)>,
     pub nodes: Vec<SavedNode>,
     pub links: Vec<SavedLink>,
     pub fields: Vec<SavedField>,
@@ -54,7 +57,17 @@ pub fn save(
 }
 
 pub fn to_string(graph: &Graph, registry: &NodeRegistry, fields: &Fields) -> Result<String, String> {
-    write(graph, registry, fields, None)
+    write(graph, registry, fields, None, &[])
+}
+
+pub fn to_string_with(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    fields: &Fields,
+    keep: Option<&[NodeId]>,
+    attrs: &[(&str, &str)],
+) -> Result<String, String> {
+    write(graph, registry, fields, keep, attrs)
 }
 
 pub fn copy(
@@ -67,7 +80,7 @@ pub fn copy(
         return None;
     }
 
-    let text = write(graph, registry, fields, Some(selection)).ok()?;
+    let text = write(graph, registry, fields, Some(selection), &[]).ok()?;
     (text.lines().count() > 1).then_some(text)
 }
 
@@ -148,10 +161,16 @@ fn write(
     registry: &NodeRegistry,
     fields: &Fields,
     keep: Option<&[NodeId]>,
+    attrs: &[(&str, &str)],
 ) -> Result<String, String> {
     let mut known: HashSet<NodeId> = HashSet::new();
-    let mut out = String::from(HEADER);
+    let header = if attrs.is_empty() { HEADER } else { NODE_HEADER };
+    let mut out = String::from(header);
     out.push('\n');
+
+    for (key, value) in attrs {
+        out.push_str(&format!("{key}|{}\n", escape(value)));
+    }
 
     for node in &graph.nodes {
         if let Some(keep) = keep
@@ -209,6 +228,7 @@ pub fn load(path: &Path) -> Result<Project, String> {
 
 pub fn parse(text: &str, label: &str) -> Result<Project, String> {
     let mut project = Project {
+        attrs: Vec::new(),
         nodes: Vec::new(),
         links: Vec::new(),
         fields: Vec::new(),
@@ -224,7 +244,7 @@ pub fn parse(text: &str, label: &str) -> Result<Project, String> {
         let at = format!("{label}:{}", number + 1);
 
         if !header {
-            if line != HEADER {
+            if line != HEADER && line != NODE_HEADER {
                 return Err(t!("error.not_project", at = at.as_str()).to_string());
             }
             header = true;
@@ -234,6 +254,9 @@ pub fn parse(text: &str, label: &str) -> Result<Project, String> {
         let parts: Vec<&str> = line.split('|').collect();
 
         match parts.as_slice() {
+            [key, value] if ATTRS.contains(key) => project
+                .attrs
+                .push(((*key).to_owned(), unescape(value))),
             ["node", id, kind, x, y] => project.nodes.push(SavedNode {
                 id: NodeId(parse_number(id, &at, "id")?),
                 kind: (*kind).to_owned(),

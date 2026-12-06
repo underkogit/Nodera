@@ -1,5 +1,6 @@
 mod app;
 mod canvas;
+mod composite;
 mod elements;
 mod graph;
 mod history;

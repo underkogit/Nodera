@@ -20,7 +20,7 @@ use textures::Textures;
 use transform::{CanvasTransform, TextRaster};
 
 use crate::elements::FileMode;
-use crate::graph::{Graph, NodeId};
+use crate::graph::{Graph, NodeId, Port};
 use crate::history::History;
 use crate::luau::LuauEngine;
 use crate::nodes::{KindId, NodeRegistry};
@@ -108,6 +108,7 @@ impl CVanvas {
         self.state.rect = rect;
 
         self.engine.scan(&mut self.registry, &mut self.graph, false);
+        self.sync_params();
 
         if self.state.is_running() {
             self.step_run();
@@ -145,6 +146,7 @@ impl CVanvas {
             Some(input::MenuAction::Copy) => self.copy_selection(),
             Some(input::MenuAction::Cut) => self.cut_selection(),
             Some(input::MenuAction::Paste) => self.paste_clipboard(),
+            Some(input::MenuAction::Group) => self.group_selection(),
             None => {}
         }
 
@@ -453,6 +455,91 @@ impl CVanvas {
     fn sync_bodies(&mut self) {
         for node in &mut self.graph.nodes {
             node.body = crate::elements::height(self.engine.elements(node.id));
+        }
+    }
+
+    fn sync_params(&mut self) {
+        for node in &mut self.graph.nodes {
+            let Some(kind) = self.registry.kind(node.kind) else {
+                continue;
+            };
+
+            let input = match kind.name.as_str() {
+                crate::composite::INPUT => true,
+                crate::composite::OUTPUT => false,
+                _ => continue,
+            };
+
+            let name = self
+                .engine
+                .field(node.id, "name")
+                .filter(|name| !name.is_empty())
+                .unwrap_or(if input { "in" } else { "out" })
+                .to_owned();
+            let ty = self
+                .engine
+                .field(node.id, "type")
+                .unwrap_or_default()
+                .to_owned();
+            let port = Port::typed(name, ty);
+            let slot = if input {
+                &mut node.inputs
+            } else {
+                &mut node.outputs
+            };
+
+            if slot.len() != 1 || slot[0] != port {
+                *slot = vec![port];
+            }
+        }
+    }
+
+    pub fn group_selection(&mut self) {
+        if self.state.selection.is_empty() {
+            self.engine.notify(t!("message.nothing_selected").to_string());
+            return;
+        }
+
+        let mut keep: Vec<NodeId> = self.state.selection.clone();
+
+        for id in self.state.selection.clone() {
+            for member in self.graph.members(id) {
+                if !keep.contains(&member) {
+                    keep.push(member);
+                }
+            }
+        }
+
+        let Some(path) = dialog::pick_node_target() else {
+            return;
+        };
+
+        let name = crate::composite::name_of(&path);
+        let category = crate::composite::category_of(&path);
+
+        let saved = crate::composite::save(
+            &self.graph,
+            &self.registry,
+            self.engine.fields(),
+            &keep,
+            &name,
+            &category,
+            &path,
+        );
+
+        match saved {
+            Ok(()) => {
+                self.engine.scan(&mut self.registry, &mut self.graph, true);
+                self.engine.notify(
+                    t!(
+                        "message.node_saved",
+                        name = name,
+                        path = path.display().to_string()
+                    )
+                    .to_string(),
+                );
+            }
+            Err(error) => self.engine.report(error),
         }
     }
 
