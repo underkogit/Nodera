@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use mlua::{MultiValue, Table, Value as LuaValue};
 
 use super::value::Value;
-use crate::graph::{Graph, NodeId};
+use crate::graph::{Graph, NodeId, Port};
 
-pub(super) fn outputs_from(result: MultiValue, names: &[String]) -> Vec<Value> {
+pub(super) fn outputs_from(result: MultiValue, names: &[Port]) -> Vec<Value> {
     if names.is_empty() {
         return Vec::new();
     }
@@ -19,12 +19,12 @@ pub(super) fn outputs_from(result: MultiValue, names: &[String]) -> Vec<Value> {
     result.iter().take(names.len()).map(Value::from_lua).collect()
 }
 
-fn outputs_from_table(table: &Table, names: &[String]) -> Vec<Value> {
+fn outputs_from_table(table: &Table, names: &[Port]) -> Vec<Value> {
     let mut values = vec![Value::Nil; names.len()];
     let mut named = false;
 
     for (index, name) in names.iter().enumerate() {
-        match table.get::<LuaValue>(name.as_str()) {
+        match table.get::<LuaValue>(name.name.as_str()) {
             Ok(LuaValue::Nil) => {}
             Ok(value) => {
                 values[index] = Value::from_lua(&value);
@@ -108,8 +108,8 @@ mod tests {
     use super::*;
     use mlua::Lua;
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
+    fn names(list: &[&str]) -> Vec<Port> {
+        list.iter().map(|name| Port::new(*name)).collect()
     }
 
     fn multi(lua: &Lua, source: &str) -> MultiValue {

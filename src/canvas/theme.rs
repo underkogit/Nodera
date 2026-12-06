@@ -22,6 +22,8 @@ pub const LINK_ACTIVE_STROKE_WIDTH: f32 = 2.5;
 pub const PORT_INPUT: Color32 = Color32::from_rgb(120, 200, 160);
 pub const PORT_OUTPUT: Color32 = Color32::from_rgb(230, 170, 90);
 pub const PORT_LABEL_OFFSET: f64 = 6.0;
+pub const PORT_TYPE_GAP: f64 = 3.0;
+pub const TEXT_TYPE: Color32 = Color32::from_rgb(120, 145, 185);
 
 pub const TEXT: Color32 = Color32::from_rgb(215, 215, 220);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 160);
@@ -29,6 +31,11 @@ pub const BODY_FILL: Color32 = Color32::from_rgb(26, 26, 30);
 pub const TRACK: Color32 = Color32::from_rgb(48, 48, 56);
 pub const TRACK_HOVER: Color32 = Color32::from_rgb(62, 62, 72);
 pub const BAR: Color32 = Color32::from_rgb(120, 170, 255);
+
+pub const HELP_SIZE: f64 = 14.0;
+pub const HELP_GAP: f64 = 4.0;
+pub const HELP: Color32 = Color32::from_rgb(150, 150, 160);
+pub const HELP_HOVER: Color32 = Color32::from_rgb(215, 215, 220);
 
 pub const TITLE_SIZE: f64 = 13.0;
 pub const DURATION_SIZE: f64 = 11.0;

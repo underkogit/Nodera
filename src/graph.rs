@@ -63,14 +63,36 @@ impl Handle {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Port {
+    pub name: String,
+    pub ty: String,
+}
+
+impl Port {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ty: String::new(),
+        }
+    }
+
+    pub fn typed(name: impl Into<String>, ty: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ty: ty.into(),
+        }
+    }
+}
+
 pub struct Node {
     pub id: NodeId,
     pub kind: KindId,
     pub title: String,
     pub position: (f64, f64),
     pub size: (f64, f64),
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
     pub body: f64,
 }
 
@@ -122,11 +144,20 @@ impl Node {
     }
 
     pub fn port_label(&self, kind: PortKind, index: usize) -> Option<&str> {
+        self.port(kind, index).map(|port| port.name.as_str())
+    }
+
+    pub fn port_type(&self, kind: PortKind, index: usize) -> Option<&str> {
+        self.port(kind, index)
+            .map(|port| port.ty.as_str())
+            .filter(|ty| !ty.is_empty())
+    }
+
+    fn port(&self, kind: PortKind, index: usize) -> Option<&Port> {
         match kind {
             PortKind::Input => self.inputs.get(index),
             PortKind::Output => self.outputs.get(index),
         }
-        .map(String::as_str)
     }
 
     pub fn port_position(&self, kind: PortKind, index: usize) -> (f64, f64) {
@@ -231,8 +262,8 @@ impl Graph {
         title: impl Into<String>,
         position: (f64, f64),
         size: (f64, f64),
-        inputs: &[&str],
-        outputs: &[&str],
+        inputs: &[Port],
+        outputs: &[Port],
     ) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id += 1;
@@ -243,8 +274,8 @@ impl Graph {
             title: title.into(),
             position,
             size,
-            inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
-            outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
             body: 0.0,
         })
     }
@@ -264,8 +295,8 @@ impl Graph {
         title: impl Into<String>,
         position: (f64, f64),
         size: (f64, f64),
-        inputs: &[&str],
-        outputs: &[&str],
+        inputs: &[Port],
+        outputs: &[Port],
     ) -> NodeId {
         self.next_id = self.next_id.max(id.0 + 1);
 
@@ -275,8 +306,8 @@ impl Graph {
             title: title.into(),
             position,
             size,
-            inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
-            outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
             body: 0.0,
         })
     }
@@ -450,13 +481,16 @@ mod tests {
         inputs: &[&str],
         outputs: &[&str],
     ) -> NodeId {
+        let inputs: Vec<Port> = inputs.iter().map(|name| Port::new(*name)).collect();
+        let outputs: Vec<Port> = outputs.iter().map(|name| Port::new(*name)).collect();
+
         graph.add_node(
             KindId::default(),
             title,
             position,
             Node::default_size(),
-            inputs,
-            outputs,
+            &inputs,
+            &outputs,
         )
     }
 
@@ -492,15 +526,18 @@ mod tests {
             "Saved",
             (10.0, 20.0),
             Node::default_size(),
-            &["a"],
-            &["b"],
+            &[Port::new("a")],
+            &[Port::new("b")],
         );
         let fresh = add(&mut graph, "Fresh", (0.0, 0.0), &[], &[]);
 
         assert_eq!(restored, NodeId(7));
         assert_eq!(fresh, NodeId(8));
         assert_eq!(graph.node(restored).unwrap().position, (10.0, 20.0));
-        assert_eq!(graph.node(restored).unwrap().inputs, vec!["a".to_owned()]);
+        assert_eq!(
+            graph.node(restored).unwrap().inputs,
+            vec![Port::new("a")]
+        );
     }
 
     #[test]

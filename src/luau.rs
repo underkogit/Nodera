@@ -2,7 +2,9 @@ mod api;
 pub mod bytes;
 mod decode;
 mod graph;
+mod http;
 mod io;
+mod regex;
 mod script;
 mod value;
 
@@ -62,6 +64,9 @@ pub struct LuauEngine {
     last_scan: Option<Instant>,
     last_eval: Option<Instant>,
     last_ui: Option<Instant>,
+    revision: u64,
+    last_ui_stamp: Option<u64>,
+    ui_calls: u64,
 }
 
 impl LuauEngine {
@@ -99,9 +104,12 @@ impl LuauEngine {
             last_scan: None,
             last_eval: None,
             last_ui: None,
+            revision: 0,
+            last_ui_stamp: None,
+            ui_calls: 0,
         };
 
-        if let Err(error) = api::install(&engine.lua, &logs) {
+        if let Err(error) = api::install(&engine.lua, &logs, &engine.clock) {
             engine.fail(format!("api: {error}"));
         }
 
@@ -157,6 +165,10 @@ impl LuauEngine {
         &self.fields
     }
 
+    pub fn fields_mut(&mut self) -> &mut HashMap<NodeId, BTreeMap<String, String>> {
+        &mut self.fields
+    }
+
     pub fn restore_fields(&mut self, values: HashMap<NodeId, BTreeMap<String, String>>) {
         self.fields = values;
     }
@@ -168,6 +180,11 @@ impl LuauEngine {
 
     pub fn elements(&self, id: NodeId) -> &[Element] {
         self.elements.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    #[allow(dead_code)]
+    pub fn ui_calls(&self) -> u64 {
+        self.ui_calls
     }
 
     pub fn duration(&self, id: NodeId) -> Option<f64> {
@@ -191,6 +208,7 @@ impl LuauEngine {
         self.messages.clear();
         self.last_eval = None;
         self.last_ui = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn scan(&mut self, registry: &mut NodeRegistry, graph: &mut Graph, force: bool) -> bool {
@@ -247,6 +265,7 @@ impl LuauEngine {
             registry.sync_instances(graph);
             self.forget_missing(graph);
             self.notice(format!("loaded {loaded} script(s)"));
+            self.revision = self.revision.wrapping_add(1);
         }
 
         changed
@@ -296,7 +315,16 @@ impl LuauEngine {
         if !force && self.last_ui.is_some_and(|at| at.elapsed() < EVAL_INTERVAL) {
             return;
         }
+
+        let stamp = self.ui_stamp(graph);
+
+        if !force && self.last_ui_stamp == Some(stamp) {
+            self.last_ui = Some(Instant::now());
+            return;
+        }
+
         self.last_ui = Some(Instant::now());
+        self.last_ui_stamp = Some(stamp);
 
         self.forget_missing(graph);
         self.elements.clear();
@@ -310,6 +338,38 @@ impl LuauEngine {
             let (_, _, ui) = self.callbacks(registry, node);
             self.call_ui(id, ui, node, &inputs);
         }
+    }
+
+    fn ui_stamp(&self, graph: &Graph) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.revision.hash(&mut hasher);
+
+        for node in &graph.nodes {
+            node.id.hash(&mut hasher);
+            node.kind.hash(&mut hasher);
+            node.title.hash(&mut hasher);
+            node.inputs.hash(&mut hasher);
+            node.outputs.hash(&mut hasher);
+        }
+
+        for link in &graph.links {
+            (link.from.node, link.from.index).hash(&mut hasher);
+            (link.to.node, link.to.index).hash(&mut hasher);
+        }
+
+        for (id, map) in &self.fields {
+            id.hash(&mut hasher);
+
+            for (key, value) in map {
+                key.hash(&mut hasher);
+                value.hash(&mut hasher);
+            }
+        }
+
+        hasher.finish()
     }
 
     fn callbacks(
@@ -346,11 +406,12 @@ impl LuauEngine {
         let lines = names
             .iter()
             .zip(values.iter())
-            .map(|(name, value)| (name.clone(), value.clone()))
+            .map(|(name, value)| (name.name.clone(), value.clone()))
             .collect();
 
         self.outputs.insert(id, outputs);
         self.lines.insert(id, lines);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn gather_inputs(&self, graph: &Graph, node: &crate::graph::Node) -> Vec<Value> {
@@ -423,11 +484,11 @@ impl LuauEngine {
         for (name, value) in node.inputs.iter().zip(inputs.iter()) {
             match value.to_lua(&self.lua) {
                 Ok(value) => {
-                    if let Err(error) = table.set(name.as_str(), value) {
-                        self.fail(format!("input {name}: {error}"));
+                    if let Err(error) = table.set(name.name.as_str(), value) {
+                        self.fail(format!("input {}: {error}", name.name));
                     }
                 }
-                Err(error) => self.fail(format!("input {name}: {error}")),
+                Err(error) => self.fail(format!("input {}: {error}", name.name)),
             }
         }
 
@@ -468,6 +529,8 @@ impl LuauEngine {
         let Some(function) = ui else {
             return;
         };
+
+        self.ui_calls = self.ui_calls.wrapping_add(1);
 
         let Some(table) = self.inputs_table(node, inputs) else {
             return;
@@ -569,6 +632,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::graph::{Port, PortKind};
 
     const CONST: &str = r#"
 return {
@@ -932,5 +996,76 @@ return {{
 
         let _ = fs::remove_file(dir.join("box.txt"));
         let _ = fs::remove_file(&absolute);
+    }
+
+    #[test]
+    fn a_script_declares_port_types() {
+        let dir = scratch("ports");
+        written(
+            &dir,
+            "typed.luau",
+            r#"
+return {
+    name = "Typed",
+    category = "Test",
+    help = "принимает a ( number ) , b ( string )",
+    inputs = { { "a", "number" }, "b" },
+    outputs = { { name = "result", type = "string" } },
+    evaluate = function(inputs)
+        return { result = tostring(inputs.a) .. tostring(inputs.b) }
+    end,
+}
+"#,
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        let kind = registry.id_of("Typed").expect("Typed");
+        let spec = registry.kind(kind).expect("kind");
+
+        assert_eq!(spec.inputs, vec![Port::typed("a", "number"), Port::new("b")]);
+        assert_eq!(spec.outputs, vec![Port::typed("result", "string")]);
+        assert_eq!(spec.help, "принимает a ( number ) , b ( string )");
+
+        let id = registry
+            .instantiate(&mut graph, kind, (0.0, 0.0))
+            .expect("typed node");
+        let node = graph.node(id).expect("node");
+
+        assert_eq!(node.port_type(PortKind::Input, 0), Some("number"));
+        assert_eq!(node.port_label(PortKind::Input, 0), Some("a"));
+        assert_eq!(node.port_type(PortKind::Input, 1), None);
+        assert_eq!(node.port_type(PortKind::Output, 0), Some("string"));
+    }
+
+    #[test]
+    fn a_malformed_port_list_is_reported() {
+        let dir = scratch("ports-broken");
+        written(
+            &dir,
+            "broken.luau",
+            r#"
+return {
+    name = "Broken",
+    inputs = { a = "number" },
+    evaluate = function(inputs)
+        return {}
+    end,
+}
+"#,
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+        engine.scan(&mut registry, &mut graph, true);
+
+        assert!(registry.id_of("Broken").is_none());
+        assert!(engine.logs().iter().any(|(text, error)| *error
+            && text.contains("inputs")
+            && text.contains("number")));
     }
 }

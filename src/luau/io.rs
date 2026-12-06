@@ -78,6 +78,115 @@ pub(super) fn write_file(path: &str, text: &str) -> (Option<bool>, Option<String
     }
 }
 
+const MAX_SEARCH: usize = 2000;
+
+pub(super) fn list_dir(path: &str) -> (Option<Vec<String>>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    match fs::read_dir(&full) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            (Some(names), None)
+        }
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
+    }
+}
+
+pub(super) fn search(root: &str, pattern: &str) -> (Option<Vec<String>>, Option<String>) {
+    let full = match resolve_path(root) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    if !full.is_dir() {
+        return (None, Some(format!("{}: not a directory", full.display())));
+    }
+
+    let needle = pattern.trim().to_lowercase();
+    let mut found = Vec::new();
+    let mut walk = vec![full.clone()];
+
+    while let Some(dir) = walk.pop() {
+        if found.len() >= MAX_SEARCH {
+            break;
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            if path.is_dir() {
+                walk.push(path);
+                continue;
+            }
+
+            let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+
+            if name.is_some_and(|name| name.contains(&needle)) {
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    found.sort();
+    (Some(found), None)
+}
+
+pub(super) fn make_dir(path: &str) -> (Option<bool>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    match fs::create_dir_all(&full) {
+        Ok(()) => (Some(true), None),
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
+    }
+}
+
+pub(super) fn remove_file(path: &str) -> (Option<bool>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    if !full.is_file() {
+        return (None, Some(format!("{}: not a file", full.display())));
+    }
+
+    match fs::remove_file(&full) {
+        Ok(()) => (Some(true), None),
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
+    }
+}
+
+pub(super) fn remove_dir(path: &str) -> (Option<bool>, Option<String>) {
+    let full = match resolve_path(path) {
+        Ok(full) => full,
+        Err(error) => return (None, Some(error)),
+    };
+
+    if !full.is_dir() {
+        return (None, Some(format!("{}: not a directory", full.display())));
+    }
+
+    match fs::remove_dir_all(&full) {
+        Ok(()) => (Some(true), None),
+        Err(error) => (None, Some(format!("{}: {error}", full.display()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +243,93 @@ mod tests {
 
         assert!(ok.is_some(), "{error:?}");
         assert_eq!(fs::read_to_string(&target).expect("written"), "hello");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nodera-fs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).expect("dir");
+        fs::write(dir.join("alpha.txt"), "a").expect("alpha");
+        fs::write(dir.join("sub/beta.bin"), "b").expect("beta");
+        dir
+    }
+
+    #[test]
+    fn a_directory_lists_its_sorted_entries() {
+        let dir = scratch("list");
+        let (names, error) = list_dir(&dir.to_string_lossy());
+
+        assert!(error.is_none());
+        assert_eq!(names.expect("names"), vec!["alpha.txt", "sub"]);
+
+        let (names, error) = list_dir("definitely-not-there-nodera");
+        assert!(names.is_none());
+        assert!(error.expect("error").contains("definitely-not-there"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_finds_files_by_name_case_insensitively() {
+        let dir = scratch("search");
+        let (found, error) = search(&dir.to_string_lossy(), "ALPHA");
+
+        assert!(error.is_none());
+        let found = found.expect("found");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("alpha.txt"), "{found:?}");
+
+        let (found, _) = search(&dir.to_string_lossy(), ".bin");
+        assert_eq!(found.expect("found").len(), 1);
+
+        let (found, error) = search(&dir.to_string_lossy(), "");
+        assert_eq!(found.expect("all").len(), 2);
+        assert!(error.is_none());
+
+        let (found, error) = search("definitely-not-there-nodera", "x");
+        assert!(found.is_none());
+        assert!(error.expect("error").contains("not a directory"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directories_are_created_and_removed() {
+        let dir = scratch("dir");
+        let target = dir.join("deep/nested");
+
+        let (ok, error) = make_dir(&target.to_string_lossy());
+        assert_eq!(ok, Some(true), "{error:?}");
+        assert!(target.is_dir());
+
+        let (ok, error) = make_dir(&target.to_string_lossy());
+        assert_eq!(ok, Some(true), "{error:?}");
+
+        let (ok, error) = remove_dir(&target.to_string_lossy());
+        assert_eq!(ok, Some(true), "{error:?}");
+        assert!(!target.exists());
+
+        let (ok, error) = remove_dir(&target.to_string_lossy());
+        assert!(ok.is_none());
+        assert!(error.expect("error").contains("not a directory"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_existing_files_are_deleted() {
+        let dir = scratch("file");
+        let target = dir.join("alpha.txt");
+
+        let (ok, error) = remove_file(&target.to_string_lossy());
+        assert_eq!(ok, Some(true), "{error:?}");
+        assert!(!target.exists());
+
+        let (ok, error) = remove_file(&target.to_string_lossy());
+        assert!(ok.is_none());
+        assert!(error.expect("error").contains("not a file"));
 
         let _ = fs::remove_dir_all(&dir);
     }

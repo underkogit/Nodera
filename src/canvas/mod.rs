@@ -23,13 +23,22 @@ use crate::elements::FileMode;
 use crate::graph::{Graph, NodeId};
 use crate::history::History;
 use crate::luau::LuauEngine;
-use crate::nodes::NodeRegistry;
+use crate::nodes::{KindId, NodeRegistry};
 use crate::project::Project;
 use crate::ui::dialog;
 
 const BROWSE_MIN: f32 = 9.0;
 const BROWSE_MAX: f32 = 42.0;
 const RUN_SLICE: Duration = Duration::from_millis(12);
+const PASTE_OFFSET: f64 = 24.0;
+
+fn help_text(registry: &NodeRegistry, kind: KindId) -> String {
+    registry
+        .kind(kind)
+        .map(|kind| kind.help.clone())
+        .filter(|help| !help.is_empty())
+        .unwrap_or_else(|| "привет".to_owned())
+}
 
 #[derive(Clone)]
 pub struct Field {
@@ -39,6 +48,7 @@ pub struct Field {
     pub mode: Option<FileMode>,
     pub default: String,
     pub options: Vec<String>,
+    pub numeric: bool,
 }
 
 pub struct CVanvas {
@@ -113,9 +123,10 @@ impl CVanvas {
         draw::render_background(&painter, &transform);
 
         let fields = self.field_placements(&transform);
-        let overlays: Vec<Rect> = fields.iter().map(|field| field.rect).collect();
+        let mut overlays: Vec<Rect> = fields.iter().map(|field| field.rect).collect();
+        overlays.extend(self.help_rects(&transform));
 
-        input::handle_interaction(
+        let action = input::handle_interaction(
             &mut self.state,
             &mut self.graph,
             &input::Scene {
@@ -128,6 +139,13 @@ impl CVanvas {
             &response,
             &transform,
         );
+
+        match action {
+            Some(input::MenuAction::Copy) => self.copy_selection(),
+            Some(input::MenuAction::Cut) => self.cut_selection(),
+            Some(input::MenuAction::Paste) => self.paste_clipboard(),
+            None => {}
+        }
 
         draw::render_graph(
             &painter,
@@ -143,7 +161,52 @@ impl CVanvas {
         draw::render_readout(&painter, &self.state, &self.graph, &self.engine, shift_held);
 
         self.render_fields(ui, &transform, &fields);
+        self.render_help(ui, &transform);
         self.controls(ui, rect);
+    }
+
+    fn help_rects(&self, transform: &CanvasTransform) -> Vec<Rect> {
+        self.graph
+            .nodes
+            .iter()
+            .map(|node| draw::help_rect(node, transform))
+            .filter(|rect| rect.intersects(transform.rect))
+            .collect()
+    }
+
+    fn render_help(&mut self, ui: &mut egui::Ui, transform: &CanvasTransform) {
+        let buttons: Vec<(KindId, Rect)> = self
+            .graph
+            .nodes
+            .iter()
+            .map(|node| (node.kind, draw::help_rect(node, transform)))
+            .filter(|(_, rect)| rect.intersects(ui.clip_rect()))
+            .collect();
+
+        for (kind, rect) in buttons {
+            let response = ui.allocate_rect(rect, Sense::click());
+            let painter = ui.painter_at(rect);
+            let color = if response.hovered() {
+                theme::HELP_HOVER
+            } else {
+                theme::HELP
+            };
+
+            painter.rect_filled(rect, theme::ELEMENT_RADIUS * transform.scale, theme::TRACK);
+
+            if let Some(style) = transform.text(theme::LABEL_SIZE) {
+                style.paint(
+                    &painter,
+                    &mut self.text_raster,
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "?",
+                    color,
+                );
+            }
+
+            response.on_hover_text(help_text(&self.registry, kind));
+        }
     }
 
     fn field_placements(&self, transform: &CanvasTransform) -> Vec<Field> {
@@ -151,21 +214,21 @@ impl CVanvas {
 
         for node in &self.graph.nodes {
             for item in widgets::layout(node, self.engine.elements(node.id), transform) {
-                let (key, default, options, mode) = match item.element {
+                let (key, default, options, mode, numeric) = match item.element {
                     crate::elements::Element::TextInput { key, value } => {
-                        (key, value, Vec::new(), None)
+                        (key, value, Vec::new(), None, false)
                     }
                     crate::elements::Element::NumberInput { key, value } => {
-                        (key, value, Vec::new(), None)
+                        (key, value, Vec::new(), None, true)
                     }
                     crate::elements::Element::FileInput { key, value, mode } => {
-                        (key, value, Vec::new(), Some(*mode))
+                        (key, value, Vec::new(), Some(*mode), false)
                     }
                     crate::elements::Element::Select {
                         key,
                         value,
                         options,
-                    } => (key, value, options.clone(), None),
+                    } => (key, value, options.clone(), None, false),
                     _ => continue,
                 };
 
@@ -180,6 +243,7 @@ impl CVanvas {
                     mode,
                     default: default.clone(),
                     options,
+                    numeric,
                 });
             }
         }
@@ -279,11 +343,12 @@ impl CVanvas {
         let inset = transform.length(theme::FIELD_INSET);
         let button = transform.length(crate::elements::FILE_BUTTON_WIDTH).clamp(BROWSE_MIN, BROWSE_MAX);
         let rect = field.rect;
-        let mut text = self
+        let stored = self
             .engine
             .field(field.node, &field.key)
             .unwrap_or("")
             .to_owned();
+        let mut text = stored.clone();
         let inner = rect.shrink(inset);
         let browse = field.mode.is_some() && inner.width() > BROWSE_MAX;
         let edit_rect = if browse {
@@ -302,7 +367,9 @@ impl CVanvas {
         );
 
         if response.changed() {
-            self.engine.set_field(field.node, &field.key, text);
+            let accepted = !field.numeric || numeric_draft(&text);
+            let kept = if accepted { text } else { stored };
+            self.engine.set_field(field.node, &field.key, kept);
         }
 
         if !browse {
@@ -371,9 +438,11 @@ impl CVanvas {
 
         let snap_position = self.state.snap_position;
         let snap_size = self.state.snap_size;
+        let clipboard = std::mem::take(&mut self.state.clipboard);
         self.state = CanvasState::default();
         self.state.snap_position = snap_position;
         self.state.snap_size = snap_size;
+        self.state.clipboard = clipboard;
     }
 
     fn step_run(&mut self) {
@@ -404,6 +473,128 @@ impl CVanvas {
     pub fn commit(&mut self, before: &str) {
         let after = self.snapshot();
         self.history.record(before, &after);
+    }
+
+    pub fn copy_selection(&mut self) {
+        let copied = crate::project::copy(
+            &self.graph,
+            &self.registry,
+            self.engine.fields(),
+            &self.state.selection,
+        );
+
+        let Some(text) = copied else {
+            self.engine.notify(t!("message.nothing_selected").to_string());
+            return;
+        };
+
+        let count = self.state.selection.len();
+        self.state.clipboard = text;
+        self.state.paste_step = 0;
+        self.engine
+            .notify(t!("message.copied", count = count).to_string());
+    }
+
+    pub fn cut_selection(&mut self) {
+        if self.state.selection.is_empty() {
+            self.engine.notify(t!("message.nothing_selected").to_string());
+            return;
+        }
+
+        let copied = crate::project::copy(
+            &self.graph,
+            &self.registry,
+            self.engine.fields(),
+            &self.state.selection,
+        );
+
+        let Some(text) = copied else {
+            self.engine.notify(t!("message.nothing_selected").to_string());
+            return;
+        };
+
+        let count = self.state.selection.len();
+        self.state.clipboard = text;
+        self.state.paste_step = 0;
+
+        let before = self.snapshot();
+        let selected: Vec<NodeId> = self.state.selection.drain(..).collect();
+
+        for id in selected {
+            self.graph.remove_node(id);
+        }
+
+        self.commit(&before);
+        self.engine
+            .notify(t!("message.cut", count = count).to_string());
+    }
+
+    pub fn paste_clipboard(&mut self) {
+        if self.state.clipboard.is_empty() {
+            self.engine.notify(t!("message.paste_empty").to_string());
+            return;
+        }
+
+        let before = self.snapshot();
+        let at = self.paste_point();
+        let pasted = crate::project::paste(
+            &self.state.clipboard,
+            &mut self.graph,
+            &self.registry,
+            self.engine.fields_mut(),
+            at,
+        );
+
+        match pasted {
+            Ok(mut ids) => {
+                ids.sort_by_key(|id| id.0);
+                self.state.selection = ids;
+                self.sync_bodies();
+                self.commit(&before);
+                let count = self.state.selection.len();
+                self.engine
+                    .notify(t!("message.pasted", count = count).to_string());
+            }
+            Err(error) => self.engine.report(error),
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.state.selection = self.graph.nodes.iter().map(|node| node.id).collect();
+    }
+
+    fn paste_point(&mut self) -> (f64, f64) {
+        let step = self.state.paste_step as f64 * PASTE_OFFSET;
+        self.state.paste_step += 1;
+
+        let anchor = self
+            .state
+            .paste_at
+            .take()
+            .filter(|point| finite_point(*point))
+            .unwrap_or_else(|| self.anchor_point());
+
+        (anchor.0 + step, anchor.1 + step)
+    }
+
+    fn anchor_point(&self) -> (f64, f64) {
+        let (x, y) = self.state.mouse_world;
+
+        if x.is_finite() && y.is_finite() {
+            return (x, y);
+        }
+
+        if self.state.rect.is_finite() {
+            let transform =
+                CanvasTransform::new(self.state.rect, self.state.zoom, self.state.offset);
+            let center = transform.to_world(self.state.rect.center());
+
+            if finite_point(center) {
+                return center;
+            }
+        }
+
+        (0.0, 0.0)
     }
 
     pub fn save_project(&self, path: &Path) -> Result<(), String> {
@@ -462,16 +653,14 @@ impl CVanvas {
             };
 
             let spec = self.registry.kind(kind).expect("kind by id");
-            let inputs: Vec<&str> = spec.inputs.iter().map(String::as_str).collect();
-            let outputs: Vec<&str> = spec.outputs.iter().map(String::as_str).collect();
             graph.restore_node(
                 node.id,
                 kind,
                 spec.name.clone(),
                 node.position,
                 node.size,
-                &inputs,
-                &outputs,
+                &spec.inputs,
+                &spec.outputs,
             );
             restored += 1;
         }
@@ -538,6 +727,32 @@ impl CVanvas {
                 });
             });
     }
+}
+
+fn finite_point(point: (f64, f64)) -> bool {
+    point.0.is_finite() && point.1.is_finite()
+}
+
+fn numeric_draft(text: &str) -> bool {
+    let mut digits = 0;
+    let mut dot = false;
+    let mut exponent = false;
+    let mut chars = text.chars().peekable();
+
+    if matches!(chars.peek(), Some('+') | Some('-')) {
+        chars.next();
+    }
+
+    for symbol in chars {
+        match symbol {
+            '0'..='9' => digits += 1,
+            '.' if !dot && !exponent => dot = true,
+            'e' | 'E' if digits > 0 && !exponent => exponent = true,
+            _ => return false,
+        }
+    }
+
+    true
 }
 
 fn restored_fields(fields: &[crate::project::SavedField], graph: &Graph) -> crate::project::Fields {
@@ -695,6 +910,56 @@ mod tests {
         canvas.play();
         assert_eq!(canvas.engine.lines(add).len(), 1);
         assert!(!canvas.state.is_running());
+    }
+
+    #[test]
+    fn node_ui_is_rebuilt_only_when_something_changed() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let append = canvas
+            .registry
+            .id_of("Array Append")
+            .expect("Array Append script");
+        let append = canvas
+            .registry
+            .instantiate(&mut canvas.graph, append, (0.0, 0.0))
+            .expect("append node");
+
+        let output = canvas
+            .registry
+            .id_of("Output")
+            .expect("Output script");
+        let output = canvas
+            .registry
+            .instantiate(&mut canvas.graph, output, (240.0, 0.0))
+            .expect("output node");
+
+        canvas.graph.link(append, 0, output, 0);
+        canvas.play();
+
+        frame(&mut canvas, &ctx, Vec::new());
+        let first = canvas.engine.elements(output).to_vec();
+        let append_before = canvas.engine.elements(append).to_vec();
+        let calls = canvas.engine.ui_calls();
+        assert!(!first.is_empty());
+
+        std::thread::sleep(Duration::from_millis(150));
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(first, canvas.engine.elements(output).to_vec());
+        assert_eq!(append_before, canvas.engine.elements(append).to_vec());
+        assert_eq!(calls, canvas.engine.ui_calls());
+
+        canvas.engine.set_field(append, "value", "7".to_owned());
+
+        std::thread::sleep(Duration::from_millis(150));
+        frame(&mut canvas, &ctx, Vec::new());
+        assert!(calls < canvas.engine.ui_calls());
+        assert!(canvas
+            .engine
+            .elements(append)
+            .iter()
+            .any(|element| matches!(element, Element::TextInput { value, .. } if value == "7")));
     }
 
     #[test]
@@ -1066,6 +1331,565 @@ mod tests {
     }
 
     #[test]
+    fn text_nodes_read_and_transform_their_fields() {
+        let mut canvas = CVanvas::new();
+
+        let place = |canvas: &mut CVanvas, name: &str, x: f64| {
+            let kind = canvas.registry.id_of(name).expect(name);
+            canvas
+                .registry
+                .instantiate(&mut canvas.graph, kind, (x, 0.0))
+                .expect(name)
+        };
+
+        let slice = place(&mut canvas, "Text Slice", 0.0);
+        canvas.engine.set_field(slice, "text", "привет мир");
+        canvas.engine.set_field(slice, "offset", "1");
+        canvas.engine.set_field(slice, "length", "6");
+
+        let find = place(&mut canvas, "Text Find", 300.0);
+        canvas.engine.set_field(find, "text", "hello world");
+        canvas.engine.set_field(find, "needle", "world");
+
+        let replace = place(&mut canvas, "Text Replace", 600.0);
+        canvas.engine.set_field(replace, "text", "a-b-c");
+        canvas.engine.set_field(replace, "pattern", "-");
+        canvas.engine.set_field(replace, "replacement", "+");
+
+        let length = place(&mut canvas, "Text Length", 900.0);
+        canvas.engine.set_field(length, "text", "привет");
+
+        let case = place(&mut canvas, "Text Case", 1200.0);
+        canvas.engine.set_field(case, "text", "hi");
+        canvas.engine.set_field(case, "mode", "upper");
+
+        let join = place(&mut canvas, "Text Join", 1500.0);
+        canvas.engine.set_field(join, "a", "foo");
+        canvas.engine.set_field(join, "b", "bar");
+        canvas.engine.set_field(join, "separator", "-");
+
+        let number = place(&mut canvas, "Text to Number", 1800.0);
+        canvas.engine.set_field(number, "text", "42.5");
+
+        canvas.play();
+
+        let errors: Vec<String> = canvas
+            .engine
+            .messages()
+            .filter(|(_, error)| *error)
+            .map(|(text, _)| text.to_owned())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let lines = canvas.engine.lines(slice);
+        assert_eq!(lines[0].1, Value::Text("привет".to_owned()));
+        assert_eq!(lines[1].1, Value::Number(6.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(find);
+        assert_eq!(lines[0].1, Value::Number(6.0));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(replace);
+        assert_eq!(lines[0].1, Value::Text("a+b+c".to_owned()));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(length);
+        assert_eq!(lines[0].1, Value::Number(6.0));
+        assert_eq!(lines[1].1, Value::Number(12.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(case);
+        assert_eq!(lines[0].1, Value::Text("HI".to_owned()));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(join);
+        assert_eq!(lines[0].1, Value::Text("foo-bar".to_owned()));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(number);
+        assert_eq!(lines[0].1, Value::Number(42.5));
+        assert_eq!(lines[1].1, Value::Bool(true));
+    }
+
+    #[test]
+    fn byte_nodes_join_xor_and_checksum_the_bytes() {
+        let mut canvas = CVanvas::new();
+
+        let from = canvas
+            .registry
+            .id_of("Text to Bytes")
+            .expect("Text to Bytes script");
+        let first = canvas
+            .registry
+            .instantiate(&mut canvas.graph, from, (0.0, 0.0))
+            .expect("first text to bytes node");
+        let second = canvas
+            .registry
+            .instantiate(&mut canvas.graph, from, (200.0, 0.0))
+            .expect("second text to bytes node");
+        canvas.engine.set_field(first, "text", "A");
+        canvas.engine.set_field(second, "text", "B");
+
+        let join_kind = canvas
+            .registry
+            .id_of("Join Bytes")
+            .expect("Join Bytes script");
+        let xor_kind = canvas.registry.id_of("XOR Bytes").expect("XOR Bytes script");
+        let checksum_kind = canvas
+            .registry
+            .id_of("Checksum")
+            .expect("Checksum script");
+        let find_kind = canvas
+            .registry
+            .id_of("Find Bytes")
+            .expect("Find Bytes script");
+
+        let join = canvas
+            .registry
+            .instantiate(&mut canvas.graph, join_kind, (400.0, 0.0))
+            .expect("join node");
+        let xor = canvas
+            .registry
+            .instantiate(&mut canvas.graph, xor_kind, (600.0, 0.0))
+            .expect("xor node");
+        let checksum = canvas
+            .registry
+            .instantiate(&mut canvas.graph, checksum_kind, (800.0, 0.0))
+            .expect("checksum node");
+        let find = canvas
+            .registry
+            .instantiate(&mut canvas.graph, find_kind, (1000.0, 0.0))
+            .expect("find node");
+
+        canvas.graph.link(first, 0, join, 0);
+        canvas.graph.link(second, 0, join, 1);
+        canvas.graph.link(join, 0, xor, 0);
+        canvas.graph.link(join, 0, find, 0);
+        canvas.graph.link(xor, 0, checksum, 0);
+        canvas.engine.set_field(xor, "key", "255");
+        canvas.engine.set_field(find, "pattern", "B");
+
+        canvas.play();
+
+        let lines = canvas.engine.lines(join);
+        match &lines[0].1 {
+            Value::Bytes(data) => assert_eq!(data.as_slice(), &[65, 66]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(2.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(xor);
+        match &lines[0].1 {
+            Value::Bytes(data) => assert_eq!(data.as_slice(), &[190, 189]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(2.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(checksum);
+        assert_eq!(lines[0].1, Value::Number(379.0));
+        assert_eq!(lines[1].1, Value::Number(2.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(find);
+        assert_eq!(lines[0].1, Value::Number(1.0));
+        assert_eq!(lines[1].1, Value::Bool(true));
+    }
+
+    #[test]
+    fn selection_cuts_and_pastes_nodes_inside_the_canvas() {
+        let mut canvas = CVanvas::new();
+
+        canvas.select_all();
+        assert_eq!(canvas.state.selection.len(), 3);
+
+        canvas.copy_selection();
+        assert!(canvas.state.clipboard.contains("|Source|"));
+        assert!(!canvas.state.clipboard.contains("nodera|1X"));
+
+        canvas.cut_selection();
+        assert!(canvas.graph.nodes.is_empty());
+        assert!(canvas.graph.links.is_empty());
+        assert!(canvas.history.can_undo());
+
+        canvas.paste_clipboard();
+        assert_eq!(canvas.graph.nodes.len(), 3);
+        assert_eq!(canvas.graph.links.len(), 2);
+        assert_eq!(canvas.state.selection.len(), 3);
+        assert!(canvas
+            .graph
+            .nodes
+            .iter()
+            .all(|node| node.position.0.is_finite() && node.position.1.is_finite()));
+
+        canvas.paste_clipboard();
+        assert_eq!(canvas.graph.nodes.len(), 6);
+        assert_eq!(canvas.graph.links.len(), 4);
+
+        canvas.state.clipboard.clear();
+        canvas.paste_clipboard();
+        assert_eq!(canvas.graph.nodes.len(), 6);
+        assert!(canvas.engine.messages().any(|(text, _)| text.contains("clipboard")));
+    }
+
+    #[test]
+    fn a_paste_carries_the_links_and_the_typed_text() {
+        let mut canvas = CVanvas::new();
+        let source = canvas
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.title == "Source")
+            .expect("source")
+            .id;
+
+        canvas.engine.set_field(source, "text", "kept".to_owned());
+        canvas.select_all();
+        canvas.copy_selection();
+        canvas.paste_clipboard();
+
+        assert_eq!(canvas.graph.nodes.len(), 6);
+        assert_eq!(canvas.graph.links.len(), 4);
+
+        let pasted = canvas.state.selection.clone();
+        assert_eq!(pasted.len(), 3);
+        assert!(!pasted.contains(&source));
+        assert!(pasted
+            .iter()
+            .any(|id| canvas.engine.field(*id, "text") == Some("kept")));
+        assert!(canvas
+            .graph
+            .links
+            .iter()
+            .any(|link| pasted.contains(&link.from.node) && pasted.contains(&link.to.node)));
+    }
+
+    #[test]
+    fn a_second_paste_lands_beside_the_first_one() {
+        let mut canvas = CVanvas::new();
+        canvas.select_all();
+        canvas.copy_selection();
+
+        canvas.paste_clipboard();
+        let first = corner(&canvas);
+
+        canvas.paste_clipboard();
+        let second = corner(&canvas);
+
+        assert!(second.0 > first.0);
+        assert!(second.1 > first.1);
+        assert_eq!(canvas.graph.nodes.len(), 9);
+    }
+
+    fn corner(canvas: &CVanvas) -> (f64, f64) {
+        canvas
+            .state
+            .selection
+            .iter()
+            .filter_map(|id| canvas.graph.node(*id))
+            .map(|node| node.position)
+            .fold((f64::INFINITY, f64::INFINITY), |acc, position| {
+                (acc.0.min(position.0), acc.1.min(position.1))
+            })
+    }
+
+    #[test]
+    fn a_number_node_takes_only_numeric_text() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let kind = canvas.registry.id_of("Number").expect("Number script");
+        let node = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("number node");
+
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let transform =
+            CanvasTransform::new(canvas.state.rect, canvas.state.zoom, canvas.state.offset);
+        let field = canvas.field_placements(&transform)[0].rect.center();
+
+        click(&mut canvas, &ctx, field, egui::PointerButton::Primary);
+
+        for letter in ["1", "2", "x", ".", "5"] {
+            frame(&mut canvas, &ctx, vec![egui::Event::Text(letter.to_owned())]);
+        }
+
+        assert_eq!(canvas.engine.field(node, "value"), Some("12.5"));
+
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let lines = canvas.engine.lines(node);
+        assert_eq!(lines[0].1, Value::Number(12.5));
+        assert_eq!(lines[1].1, Value::Text("12.5".to_owned()));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        canvas.engine.set_field(node, "value", "-".to_owned());
+        canvas.play();
+        frame(&mut canvas, &ctx, Vec::new());
+
+        let lines = canvas.engine.lines(node);
+        assert_eq!(lines[0].1, Value::Number(0.0));
+        assert_eq!(lines[2].1, Value::Bool(false));
+    }
+
+    #[test]
+    fn array_nodes_build_sort_and_slice_lists() {
+        let mut canvas = CVanvas::new();
+
+        let place = |canvas: &mut CVanvas, name: &str, x: f64| {
+            let kind = canvas.registry.id_of(name).expect(name);
+            canvas
+                .registry
+                .instantiate(&mut canvas.graph, kind, (x, 0.0))
+                .expect(name)
+        };
+
+        let create = place(&mut canvas, "Create List", 0.0);
+        canvas.engine.set_field(create, "a", "9");
+        canvas.engine.set_field(create, "items", "3, 1, 2");
+        canvas.engine.set_field(create, "separator", ",");
+
+        let length = place(&mut canvas, "Array Length", 300.0);
+        let get = place(&mut canvas, "Array Get", 600.0);
+        let slice = place(&mut canvas, "Array Slice", 900.0);
+        let join = place(&mut canvas, "Array Join", 1200.0);
+        let sort = place(&mut canvas, "Array Sort", 1500.0);
+        let find = place(&mut canvas, "Array Find", 1800.0);
+        let append = place(&mut canvas, "Array Append", 2100.0);
+        let split = place(&mut canvas, "Split Text", 2400.0);
+
+        for target in [length, get, slice, join, sort, find, append] {
+            canvas.graph.link(create, 0, target, 0);
+        }
+
+        canvas.engine.set_field(get, "index", "2");
+        canvas.engine.set_field(slice, "offset", "2");
+        canvas.engine.set_field(slice, "length", "2");
+        canvas.engine.set_field(join, "glue", "-");
+        canvas.engine.set_field(sort, "order", "Descending");
+        canvas.engine.set_field(find, "value", "2");
+        canvas.engine.set_field(append, "value", "4");
+        canvas.engine.set_field(split, "text", "x, y");
+
+        canvas.play();
+
+        let errors: Vec<String> = canvas
+            .engine
+            .messages()
+            .filter(|(_, error)| *error)
+            .map(|(text, _)| text.to_owned())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let lines = canvas.engine.lines(create);
+        match &lines[0].1 {
+            Value::List(items) => assert_eq!(items.len(), 4, "{items:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(4.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(length);
+        assert_eq!(lines[0].1, Value::Number(4.0));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(get);
+        assert_eq!(lines[0].1, Value::Number(3.0));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(slice);
+        match &lines[0].1 {
+            Value::List(items) => {
+                assert_eq!(items.len(), 2, "{items:?}");
+                assert_eq!(items[0], Value::Number(3.0));
+                assert_eq!(items[1], Value::Number(1.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(2.0));
+
+        let lines = canvas.engine.lines(join);
+        assert_eq!(lines[0].1, Value::Text("9-3-1-2".to_owned()));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(sort);
+        match &lines[0].1 {
+            Value::List(items) => {
+                assert_eq!(items.len(), 4, "{items:?}");
+                assert_eq!(items[0], Value::Number(9.0));
+                assert_eq!(items[3], Value::Number(1.0));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let lines = canvas.engine.lines(find);
+        assert_eq!(lines[0].1, Value::Number(4.0));
+        assert_eq!(lines[1].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(append);
+        match &lines[0].1 {
+            Value::List(items) => assert_eq!(items.len(), 5, "{items:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(5.0));
+
+        let lines = canvas.engine.lines(split);
+        match &lines[0].1 {
+            Value::List(items) => {
+                assert_eq!(items.len(), 2, "{items:?}");
+                assert_eq!(items[0], Value::Text("x".to_owned()));
+                assert_eq!(items[1], Value::Text("y".to_owned()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(2.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+    }
+
+    #[test]
+    fn regex_file_and_http_nodes_do_their_jobs() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let place = |canvas: &mut CVanvas, name: &str, x: f64| {
+            let kind = canvas.registry.id_of(name).expect(name);
+            canvas
+                .registry
+                .instantiate(&mut canvas.graph, kind, (x, 0.0))
+                .expect(name)
+        };
+
+        let matched = place(&mut canvas, "Regex Match", 0.0);
+        canvas.engine.set_field(matched, "text", "order 42 ships");
+        canvas.engine.set_field(matched, "pattern", r"\d+");
+
+        let all = place(&mut canvas, "Regex Find All", 300.0);
+        canvas.engine.set_field(all, "text", "one two 3 three");
+        canvas.engine.set_field(all, "pattern", "[a-z]+");
+
+        let replaced = place(&mut canvas, "Regex Replace", 600.0);
+        canvas.engine.set_field(replaced, "text", "a-b-c");
+        canvas.engine.set_field(replaced, "pattern", "-");
+        canvas.engine.set_field(replaced, "replacement", "+");
+
+        let split = place(&mut canvas, "Regex Split", 900.0);
+        canvas.engine.set_field(split, "text", "a  b c");
+        canvas.engine.set_field(split, "pattern", r"\s+");
+
+        let broken = place(&mut canvas, "Regex Match", 1200.0);
+        canvas.engine.set_field(broken, "text", "text");
+        canvas.engine.set_field(broken, "pattern", "[");
+
+        let listing = place(&mut canvas, "List Dir", 1500.0);
+        canvas.engine.set_field(listing, "path", "nodes");
+
+        let found = place(&mut canvas, "Search Files", 1800.0);
+        canvas.engine.set_field(found, "root", "nodes");
+        canvas.engine.set_field(found, "pattern", ".luau");
+
+        let made = place(&mut canvas, "Make Dir", 2100.0);
+        let removed = place(&mut canvas, "Delete Dir", 2400.0);
+        let created = std::env::temp_dir().join(format!("nodera-nodes-made-{}", std::process::id()));
+        let doomed = std::env::temp_dir().join(format!("nodera-nodes-doomed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&created);
+        let _ = std::fs::remove_dir_all(&doomed);
+        std::fs::create_dir_all(&doomed).expect("doomed");
+        canvas.engine.set_field(made, "path", created.to_string_lossy().into_owned());
+        canvas.engine.set_field(removed, "path", doomed.to_string_lossy().into_owned());
+
+        let request = place(&mut canvas, "HTTP GET", 2700.0);
+        canvas.engine.set_field(request, "url", "http://127.0.0.1:1/");
+        canvas.engine.set_field(request, "timeout", "500");
+
+        let send = place(&mut canvas, "HTTP POST", 3000.0);
+        canvas.engine.set_field(send, "url", "http://127.0.0.1:1/");
+        canvas.engine.set_field(send, "body", "{}");
+        canvas.engine.set_field(send, "timeout", "500");
+
+        canvas.play();
+
+        while canvas.state.is_running() {
+            frame(&mut canvas, &ctx, Vec::new());
+        }
+
+        let errors: Vec<String> = canvas
+            .engine
+            .messages()
+            .filter(|(_, error)| *error)
+            .map(|(text, _)| text.to_owned())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let lines = canvas.engine.lines(matched);
+        assert_eq!(lines[0].1, Value::Text("42".to_owned()));
+        assert_eq!(lines[1].1, Value::Number(7.0));
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(broken);
+        assert_eq!(lines[2].1, Value::Bool(false));
+
+        let lines = canvas.engine.lines(all);
+        match &lines[0].1 {
+            Value::List(items) => assert_eq!(items.len(), 3, "{items:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(3.0));
+
+        let lines = canvas.engine.lines(replaced);
+        assert_eq!(lines[0].1, Value::Text("a+b+c".to_owned()));
+        assert_eq!(lines[1].1, Value::Number(2.0));
+
+        let lines = canvas.engine.lines(split);
+        match &lines[0].1 {
+            Value::List(items) => assert_eq!(items.len(), 3, "{items:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[1].1, Value::Number(3.0));
+
+        let lines = canvas.engine.lines(listing);
+        match &lines[1].1 {
+            Value::Number(count) => assert!(*count >= 7.0, "{count}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(found);
+        match &lines[0].1 {
+            Value::List(items) => assert!(items.len() >= 40, "{}", items.len()),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lines[2].1, Value::Bool(true));
+
+        let lines = canvas.engine.lines(made);
+        assert_eq!(lines[0].1, Value::Bool(true));
+        assert!(created.is_dir());
+
+        let lines = canvas.engine.lines(removed);
+        assert_eq!(lines[0].1, Value::Bool(true));
+        assert!(!doomed.exists());
+
+        let lines = canvas.engine.lines(request);
+        assert_eq!(lines[0].1, Value::Number(0.0));
+        assert_eq!(lines[2].1, Value::Bool(false));
+        match &lines[3].1 {
+            Value::Text(text) => assert!(!text.is_empty(), "{text}"),
+            other => panic!("{other:?}"),
+        }
+
+        let lines = canvas.engine.lines(send);
+        assert_eq!(lines[0].1, Value::Number(0.0));
+        assert_eq!(lines[2].1, Value::Bool(false));
+
+        let _ = std::fs::remove_dir_all(&created);
+    }
+
+    #[test]
     fn a_select_field_carries_its_options() {
         let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
@@ -1378,6 +2202,48 @@ mod tests {
     }
 
     #[test]
+    fn the_help_button_sits_in_the_header_corner() {
+        let canvas = CVanvas::new();
+        let transform = CanvasTransform::new(screen(), canvas.state.zoom, canvas.state.offset);
+        let node = canvas.graph.nodes.first().expect("node");
+        let (min_x, _, max_x, max_y) = node.bounds();
+        let header = transform.bounds_rect((
+            min_x,
+            max_y - crate::graph::Node::HEADER_HEIGHT,
+            max_x,
+            max_y,
+        ));
+        let rect = draw::help_rect(node, &transform);
+
+        assert!(header.contains_rect(rect));
+        assert!(rect.center().x > header.center().x);
+        assert_eq!(help_text(&canvas.registry, node.kind), "привет");
+    }
+
+    #[test]
+    fn ports_print_their_type_and_every_node_shows_a_question_mark() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let output = frame(&mut canvas, &ctx, Vec::new());
+
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(texts.iter().any(|text| text == "(number)"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "(any)"));
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "?").count(),
+            canvas.graph.nodes.len()
+        );
+    }
+
+    #[test]
     fn a_box_drag_selects_every_node_it_covers() {
         let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
@@ -1464,11 +2330,11 @@ mod tests {
     #[test]
     fn a_double_click_finds_the_script_of_a_node() {
         let mut canvas = CVanvas::new();
-        let number_kind = canvas.registry.id_of("Number").expect("Number builtin");
-        let number = canvas
+        let plain_kind = canvas.registry.id_of("Subtract").expect("Subtract builtin");
+        let plain = canvas
             .registry
-            .instantiate(&mut canvas.graph, number_kind, (0.0, 300.0))
-            .expect("number node");
+            .instantiate(&mut canvas.graph, plain_kind, (0.0, 300.0))
+            .expect("plain node");
 
         let probe = |canvas: &CVanvas, title: &str| {
             let position = canvas
@@ -1493,9 +2359,9 @@ mod tests {
         assert!(path.is_file(), "{}", path.display());
 
         assert!(
-            input::source_path(&canvas.graph, &canvas.registry, probe(&canvas, "Number")).is_none()
+            input::source_path(&canvas.graph, &canvas.registry, probe(&canvas, "Subtract")).is_none()
         );
-        assert!(canvas.graph.node(number).is_some());
+        assert!(canvas.graph.node(plain).is_some());
     }
 
     fn size(canvas: &CVanvas, title: &str) -> (f64, f64) {

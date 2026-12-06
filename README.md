@@ -1,6 +1,6 @@
 # Nodera
 
-A node-graph editor written in Rust (egui/eframe). Nodes are written in Luau: each `nodes/<name>.luau` file returns a table containing ports and logic, and the editor picks it up without restarting. Values carried by connections are dynamic: `nil`, booleans, numbers, text, and byte arrays. Nodes can read and write files, decode bytes to text, slice them by offset, and display images.
+A node-graph editor written in Rust (egui/eframe). Nodes are written in Luau: each `nodes/<category>/<name>.luau` file returns a table containing ports and logic, and the editor picks it up without restarting. Values carried by connections are dynamic: `nil`, booleans, numbers, text, and byte arrays. Nodes can read and write files, decode bytes to text, slice them by offset, and display images.
 
 The project is a single binary with no network access or external runtime. Node logic runs in a Luau sandbox; the editor itself remains in Rust.
 
@@ -12,7 +12,8 @@ The project is a single binary with no network access or external runtime. Node 
 - 128-step history. All project-changing actions can be undone: moving or resizing, adding or deleting nodes, connections, field input, and loading a file.
 - Hot script reload: scans every 250 ms for changes in modification time and file size. A script with an error does not break its node—the last working version is retained, and the error is shown on the canvas.
 - Node bodies are built from elements: text, indicators, separators, spacers, images, input fields, file pickers, and combo boxes.
-- Files and bytes: read and write text, read bytes, slice by offset, decode using eight encodings, and display images from memory.
+- Files and bytes: read and write text, read bytes, slice, join, XOR, search, and checksum byte arrays, decode using eight encodings, and display images from memory.
+- Text: join, slice by UTF-8 characters, change case, replace, search, measure length, and parse numbers.
 - Projects use the `*.nodera` text format; field values are saved along with the graph.
 - Console: `print` output from scripts and engine messages.
 
@@ -46,6 +47,8 @@ A demo graph, `Source → Add → Output`, is on the canvas at startup. Click `P
 | Menus and palette | Right-click empty space; right-click a node for its menu |
 | Open node source | Double-click the node or right-click → `Open source` |
 | Delete selection | `Delete` or `Backspace` |
+| Copy / cut / paste | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` |
+| Select everything | `Ctrl+A` |
 | Open project | `Ctrl+O` |
 | Close project | `Ctrl+W` |
 | Save / Save as | `Ctrl+S` / `Ctrl+Shift+S` |
@@ -53,37 +56,56 @@ A demo graph, `Source → Add → Output`, is on the canvas at startup. Click `P
 
 The `File` menu duplicates these actions. `View` opens the console and provides two independent grid-snapping options: one for position and one for size.
 
+Copy, cut, and paste use an in-program clipboard only: nothing is read from or written to the OS clipboard. A copied selection keeps its links, node sizes, and typed field values, so a pasted group is wired exactly like the original. Nodes land under the mouse pointer (or at the view center when the pointer is off-canvas), and every following paste is offset a little so the copies do not sit on top of each other.
+
+Every node carries a `?` button in the top-right corner of its header; hovering it shows the hint declared by the node script's `help` field, or `привет` for scripts that declare none.
+
 Closing a project clears the graph, history, values, fields, timings, logs, and image cache. Grid checkboxes and view settings persist after closing.
 
 ## Nodes
 
-Node types are defined by scripts in `nodes/`. Ready-made types:
+Node types are defined by scripts in `nodes/`, grouped into category subfolders (`input`, `math`, `utility`, `output`, `file`, `bytes`, `text`); the scan is recursive, and the folders `bytes` and `text` match the palette category set by the script's `category` field. Ready-made types:
 
 | Script | Type | Category | Inputs | Outputs |
 | --- | --- | --- | --- | --- |
-| `source.luau` | Source | Input | — | value, value2 |
-| `text_input.luau` | Text Input | Input | — | text |
-| `numbers.luau` | Numbers | Input | — | text, count, bytes, ok |
-| `add.luau` | Add | Math | a, b | result |
-| `multiply.luau` | Multiply | Math | a, b | result |
-| `clamp.luau` | Clamp | Math | value, low, high | result |
-| `sine.luau` | Sine | Math | degrees | value |
-| `counter.luau` | Counter | Utility | step | count |
-| `output.luau` | Output | Output | value | — |
-| `preview.luau` | Preview | Output | value | — |
-| `print.luau` | Print | Output | value | — |
-| `view_image.luau` | View Image | Output | bytes | — |
-| `file_read.luau` | Read File | File | path | text, ok |
-| `file_write.luau` | Write File | File | path, text | ok |
-| `read_bytes.luau` | Read Bytes | File | — | bytes, ok |
-| `byte_range.luau` | Byte Range | File | bytes | slice, count, ok |
-| `bytes_to_text.luau` | Bytes to Text | Convert | bytes | text, ok |
+| `input/source.luau` | Source | Input | — | value, value2 |
+| `input/text_input.luau` | Text Input | Input | — | text |
+| `input/number.luau` | Number | Input | — | value, text, ok |
+| `input/numbers.luau` | Numbers | Input | — | text, count, bytes, ok |
+| `math/add.luau` | Add | Math | a, b | result |
+| `math/multiply.luau` | Multiply | Math | a, b | result |
+| `math/clamp.luau` | Clamp | Math | value, low, high | result |
+| `math/sine.luau` | Sine | Math | degrees | value |
+| `utility/counter.luau` | Counter | Utility | step | count |
+| `output/output.luau` | Output | Output | value | — |
+| `output/preview.luau` | Preview | Output | value | — |
+| `output/print.luau` | Print | Output | value | — |
+| `output/view_image.luau` | View Image | Output | bytes | — |
+| `file/file_read.luau` | Read File | File | path | text, ok |
+| `file/file_write.luau` | Write File | File | path, text | ok |
+| `bytes/read_bytes.luau` | Read Bytes | Bytes | — | bytes, ok |
+| `bytes/byte_range.luau` | Byte Range | Bytes | bytes | slice, count, ok |
+| `bytes/bytes_to_text.luau` | Bytes to Text | Bytes | bytes | text, ok |
+| `bytes/from_text.luau` | Text to Bytes | Bytes | text | bytes, count, ok |
+| `bytes/join.luau` | Join Bytes | Bytes | a, b | bytes, count, ok |
+| `bytes/xor.luau` | XOR Bytes | Bytes | bytes, key | bytes, count, ok |
+| `bytes/find.luau` | Find Bytes | Bytes | bytes, pattern | index, ok |
+| `bytes/checksum.luau` | Checksum | Bytes | bytes | sum, count, ok |
+| `text/join.luau` | Text Join | Text | a, b | text, ok |
+| `text/slice.luau` | Text Slice | Text | text | text, count, ok |
+| `text/case.luau` | Text Case | Text | text | text, ok |
+| `text/replace.luau` | Text Replace | Text | text | text, ok |
+| `text/find.luau` | Text Find | Text | text | index, ok |
+| `text/length.luau` | Text Length | Text | text | chars, bytes, ok |
+| `text/number.luau` | Text to Number | Text | text | number, ok |
 
-A script with the same `name` as a built-in type replaces it. Without scripts, these types are available: `Source`, `Number`, `String`, `Add`, `Subtract`, `Multiply`, `Divide`, `Clamp`, `Output`, and `Print`. A node without `evaluate` acts as a pass-through.
+A script with the same `name` as a built-in type replaces it. Without scripts, these types are available: `Source`, `Number`, `String`, `Add`, `Subtract`, `Multiply`, `Divide`, `Clamp`, `Output`, and `Print`. The shipped `nodes/` take over most of them, so only `String`, `Subtract`, and `Divide` stay script-less. A node without `evaluate` acts as a pass-through.
+
+Ports may also declare a data type: `inputs = { { "a", "number" }, { "b", "string" }, "flag" }` or `{ name = "a", type = "number" }`. The type is printed next to the port name on the canvas (`a (number)`) and is a label only — values carried by links stay dynamic.
 
 ### Custom nodes
 
-Example: `nodes/half.luau`:
+Example: `nodes/math/half.luau`:
 
 ```lua
 return {
@@ -168,7 +190,7 @@ Unknown node types are skipped when loading, with a message; the rest of the gra
 | `src/luau.rs`, `src/luau/` | Luau engine: scanning, sandbox, budget, values, bytes, codecs, file API |
 | `src/canvas/` | Canvas: input, rendering, text, textures, palette, theme |
 | `src/ui/` | Panels, menus, console, native dialogs, UI font |
-| `nodes/` | Node scripts and demo images |
+| `nodes/` | Node scripts in category subfolders and demo images |
 | `projects/` | Example projects |
 | `locales/en.yml` | UI strings |
 
@@ -182,7 +204,7 @@ Frame flow: scan scripts → evaluation step or idle body update → input field
 cargo test --offline
 ```
 
-There are 149 tests and 3 benchmarks marked `#[ignore]`: `canvas::transform::zoom_text_cost`, `canvas::tests::zoom_frame_cost`, and `canvas::textures::bytes_memo_cost`.
+There are 151 tests and 3 benchmarks marked `#[ignore]`: `canvas::transform::zoom_text_cost`, `canvas::tests::zoom_frame_cost`, and `canvas::textures::bytes_memo_cost`.
 
 ```powershell
 cargo test --offline -- zoom_frame_cost --ignored --nocapture

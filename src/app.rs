@@ -26,6 +26,14 @@ const REDO_ALT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
     egui::Key::Z,
 );
+const COPY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::C);
+const CUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::X);
+const PASTE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::V);
+const SELECT_ALL: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
 
 pub enum Action {
     Open,
@@ -38,6 +46,33 @@ pub enum Action {
     ToggleSnapPosition,
     ToggleSnapSize,
     Exit,
+}
+
+fn forward_to_text_edit(ctx: &egui::Context, copy: bool, cut: bool, paste: bool) {
+    let mut events = Vec::new();
+
+    if copy {
+        events.push(egui::Event::Copy);
+    }
+
+    if cut {
+        events.push(egui::Event::Cut);
+    }
+
+    if paste
+        && let Some(text) = system_text()
+    {
+        events.push(egui::Event::Paste(text));
+    }
+
+    if !events.is_empty() {
+        ctx.input_mut(|input| input.events.extend(events));
+    }
+}
+
+fn system_text() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    clipboard.get_text().ok().filter(|text| !text.is_empty())
 }
 
 pub struct NoderaApp {
@@ -189,6 +224,36 @@ impl NoderaApp {
         if undo {
             self.canvas.undo();
         }
+
+        let (copy, cut, paste, select_all) = ctx.input_mut(|input| {
+            (
+                input.consume_shortcut(&COPY),
+                input.consume_shortcut(&CUT),
+                input.consume_shortcut(&PASTE),
+                input.consume_shortcut(&SELECT_ALL),
+            )
+        });
+
+        if ctx.text_edit_focused() {
+            forward_to_text_edit(ctx, copy, cut, paste);
+            return;
+        }
+
+        if copy {
+            self.canvas.copy_selection();
+        }
+
+        if cut {
+            self.canvas.cut_selection();
+        }
+
+        if paste {
+            self.canvas.paste_clipboard();
+        }
+
+        if select_all {
+            self.canvas.select_all();
+        }
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
@@ -234,5 +299,26 @@ impl eframe::App for NoderaApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         WINDOW_BG.to_normalized_gamma_f32()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_focused_text_edit_receives_the_clipboard_events() {
+        let ctx = egui::Context::default();
+        let mut events = Vec::new();
+
+        let mut output = ctx.run_pass(Default::default(), |ctx| {
+            forward_to_text_edit(ctx, true, true, false);
+            events = ctx.input(|input| input.events.clone());
+        });
+        output.textures_delta.clear();
+
+        assert!(events.iter().any(|event| matches!(event, egui::Event::Copy)));
+        assert!(events.iter().any(|event| matches!(event, egui::Event::Cut)));
+        assert!(!events.iter().any(|item| matches!(item, egui::Event::Paste(_))));
     }
 }

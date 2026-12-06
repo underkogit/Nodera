@@ -19,6 +19,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         env!("CARGO_PKG_NAME"),
         eframe::NativeOptions {
+            clipboard_shortcuts: false,
             viewport: egui::ViewportBuilder::default()
                 .with_title(env!("CARGO_PKG_NAME"))
                 .with_inner_size([1280.0, 800.0])
@@ -319,5 +320,50 @@ mod tests {
         assert!(path.is_file(), "{}", path.display());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn objects_are_copied_and_pasted_inside_the_program_only() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+
+        let mut warmup = ctx.run_pass(Default::default(), |ctx| app.shortcuts(ctx));
+        warmup.textures_delta.clear();
+
+        let press = |app: &mut NoderaApp, key: egui::Key| {
+            let mut input = egui::RawInput::default();
+            input.events.push(shortcut(key, false));
+            let mut output = ctx.run_pass(input, |ctx| app.shortcuts(ctx));
+            output.textures_delta.clear();
+        };
+
+        press(&mut app, egui::Key::A);
+        assert_eq!(app.canvas.state.selection.len(), 3);
+
+        press(&mut app, egui::Key::C);
+        assert!(app.canvas.state.clipboard.contains("|Source|"));
+        assert_eq!(app.canvas.graph.nodes.len(), 3);
+
+        press(&mut app, egui::Key::X);
+        assert!(app.canvas.graph.nodes.is_empty());
+        assert!(app.canvas.graph.links.is_empty());
+        assert!(app.can_undo());
+
+        press(&mut app, egui::Key::V);
+        assert_eq!(app.canvas.graph.nodes.len(), 3);
+        assert_eq!(app.canvas.graph.links.len(), 2);
+        assert!(app
+            .canvas
+            .graph
+            .nodes
+            .iter()
+            .all(|node| node.position.0.is_finite() && node.position.1.is_finite()));
+
+        press(&mut app, egui::Key::Z);
+        assert!(app.canvas.graph.nodes.is_empty());
+
+        app.canvas.state.clipboard.clear();
+        press(&mut app, egui::Key::V);
+        assert!(app.canvas.graph.nodes.is_empty());
     }
 }

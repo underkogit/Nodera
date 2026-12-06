@@ -36,6 +36,9 @@ canvas:
   more: "+%{count} more"
   open_source: Open source "%{title}"
   delete: Delete "%{title}"
+  copy: "Copy %{count} node(s)"
+  cut: "Cut %{count} node(s)"
+  paste: Paste
   choose_file: Choose file
   choose_target: Choose target
 palette:
@@ -57,6 +60,7 @@ error:
   type_pipe: "node type name cannot contain '|': %{name}"
   file_too_big: "%{path}: file is larger than 8 MB"
   field: "field %{key}: %{error}"
+  clipboard_empty: nothing to paste
 message:
   project_saved: "project saved: %{path}"
   project_opened: project opened
@@ -67,3 +71,8 @@ message:
   redone: redo
   history_empty: nothing to undo
   history_full: nothing to redo
+  nothing_selected: nothing selected
+  copied: "copied %{count} node(s)"
+  cut: "cut %{count} node(s)"
+  pasted: "pasted %{count} node(s)"
+  paste_empty: clipboard is empty

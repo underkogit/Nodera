@@ -103,6 +103,9 @@ pub struct CanvasState {
     pub menu_world: Option<(f64, f64)>,
     pub palette_filter: String,
     pub pending: Option<String>,
+    pub clipboard: String,
+    pub paste_at: Option<(f64, f64)>,
+    pub paste_step: usize,
 }
 
 impl Default for CanvasState {
@@ -126,6 +129,9 @@ impl Default for CanvasState {
             menu_world: None,
             palette_filter: String::new(),
             pending: None,
+            clipboard: String::new(),
+            paste_at: None,
+            paste_step: 0,
         }
     }
 }

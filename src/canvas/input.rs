@@ -13,6 +13,13 @@ pub struct Scene<'a> {
     pub overlays: &'a [egui::Rect],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
 pub fn handle_interaction(
     state: &mut CanvasState,
     graph: &mut Graph,
@@ -21,7 +28,7 @@ pub fn handle_interaction(
     ui: &mut egui::Ui,
     response: &Response,
     transform: &CanvasTransform,
-) {
+) -> Option<MenuAction> {
     let port_tolerance = state.world_tolerance(10.0);
     let link_tolerance = state.world_tolerance(6.0);
     let handle_reach = state.world_tolerance(HANDLE_REACH);
@@ -56,17 +63,17 @@ pub fn handle_interaction(
         }
     }
 
-    node_menu(state, graph, scene, history, response);
+    let action = node_menu(state, graph, scene, history, response);
 
     let Some((_, world)) = hovered else {
         update_cursor(state, ui, response);
-        return;
+        return action;
     };
 
     if ui.input(|i| i.pointer.middle_down()) && response.dragged_by(egui::PointerButton::Middle) {
         state.offset += response.drag_delta();
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        return;
+        return action;
     }
 
     let on_overlay = hovered
@@ -125,6 +132,7 @@ pub fn handle_interaction(
     }
 
     update_cursor(state, ui, response);
+    action
 }
 
 pub fn snapshot(graph: &Graph, registry: &NodeRegistry, fields: &crate::project::Fields) -> String {
@@ -179,7 +187,7 @@ fn node_menu(
     scene: &Scene<'_>,
     history: &mut History,
     response: &Response,
-) {
+) -> Option<MenuAction> {
     if response.secondary_clicked() {
         state.menu_world = Some(state.mouse_world);
         state.palette_filter.clear();
@@ -195,11 +203,47 @@ fn node_menu(
     let mut remove = None;
     let mut focus = None;
     let mut source = None;
+    let mut action = None;
+    let targets = if state.selection.is_empty() {
+        subject.into_iter().collect::<Vec<_>>()
+    } else {
+        state.selection.clone()
+    };
 
     let shown = Popup::context_menu(response)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(230.0);
+
+            if !targets.is_empty() {
+                if ui.button(t!("canvas.copy", count = targets.len())).clicked() {
+                    state.selection = targets.clone();
+                    action = Some(MenuAction::Copy);
+                    ui.close();
+                }
+
+                if ui.button(t!("canvas.cut", count = targets.len())).clicked() {
+                    state.selection = targets.clone();
+                    action = Some(MenuAction::Cut);
+                    ui.close();
+                }
+            }
+
+            if ui
+                .add_enabled(
+                    !state.clipboard.is_empty(),
+                    egui::Button::new(t!("canvas.paste")),
+                )
+                .clicked()
+            {
+                state.paste_at = Some(world);
+                action = Some(MenuAction::Paste);
+                ui.close();
+            }
+
+            if !targets.is_empty() {
+                ui.separator();
+            }
 
             if let (Some(id), Some(title)) = (subject, subject_title) {
                 if script_of(
@@ -276,6 +320,8 @@ fn node_menu(
     if let Some(id) = focus {
         state.select_only(id);
     }
+
+    action
 }
 
 fn begin_drag(

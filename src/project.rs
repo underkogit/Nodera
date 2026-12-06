@@ -54,11 +54,108 @@ pub fn save(
 }
 
 pub fn to_string(graph: &Graph, registry: &NodeRegistry, fields: &Fields) -> Result<String, String> {
+    write(graph, registry, fields, None)
+}
+
+pub fn copy(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    fields: &Fields,
+    selection: &[NodeId],
+) -> Option<String> {
+    if selection.is_empty() {
+        return None;
+    }
+
+    let text = write(graph, registry, fields, Some(selection)).ok()?;
+    (text.lines().count() > 1).then_some(text)
+}
+
+pub fn paste(
+    text: &str,
+    graph: &mut Graph,
+    registry: &NodeRegistry,
+    fields: &mut Fields,
+    at: (f64, f64),
+) -> Result<Vec<NodeId>, String> {
+    let project = parse(text, "clipboard")?;
+
+    let min_x = project
+        .nodes
+        .iter()
+        .map(|node| node.position.0)
+        .fold(f64::INFINITY, f64::min);
+    let min_y = project
+        .nodes
+        .iter()
+        .map(|node| node.position.1)
+        .fold(f64::INFINITY, f64::min);
+
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Err(t!("error.clipboard_empty").to_string());
+    }
+
+    let shift = (at.0 - min_x, at.1 - min_y);
+    let mut placed: HashMap<NodeId, NodeId> = HashMap::new();
+
+    for node in &project.nodes {
+        let Some(kind) = registry.id_of(&node.kind) else {
+            continue;
+        };
+
+        let position = (node.position.0 + shift.0, node.position.1 + shift.1);
+
+        if let Some(id) = registry.instantiate(graph, kind, position)
+            && let Some(created) = graph.node_mut(id)
+        {
+            created.resize(node.size);
+            placed.insert(node.id, id);
+        }
+    }
+
+    if placed.is_empty() {
+        return Err(t!("error.clipboard_empty").to_string());
+    }
+
+    for link in &project.links {
+        let (Some(from), Some(to)) = (placed.get(&link.from), placed.get(&link.to)) else {
+            continue;
+        };
+
+        graph.link(*from, link.from_index, *to, link.to_index);
+    }
+
+    for field in &project.fields {
+        let Some(id) = placed.get(&field.node) else {
+            continue;
+        };
+
+        fields
+            .entry(*id)
+            .or_default()
+            .insert(field.key.clone(), field.value.clone());
+    }
+
+    Ok(placed.into_values().collect())
+}
+
+fn write(
+    graph: &Graph,
+    registry: &NodeRegistry,
+    fields: &Fields,
+    keep: Option<&[NodeId]>,
+) -> Result<String, String> {
     let mut known: HashSet<NodeId> = HashSet::new();
     let mut out = String::from(HEADER);
     out.push('\n');
 
     for node in &graph.nodes {
+        if let Some(keep) = keep
+            && !keep.contains(&node.id)
+        {
+            continue;
+        }
+
         let Some(kind) = registry.kind(node.kind) else {
             continue;
         };
@@ -399,5 +496,68 @@ mod tests {
         assert!(error.contains("unexpected"), "{error}");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_selection_is_copied_and_pasted_with_its_fields() {
+        let (graph, registry) = demo();
+        let mut graph = graph;
+        let mut fields = Fields::new();
+        let source = graph.nodes[0].id;
+        let add = graph.nodes[1].id;
+        fields
+            .entry(source)
+            .or_default()
+            .insert("value".to_owned(), "7".to_owned());
+
+        assert!(copy(&graph, &registry, &fields, &[]).is_none());
+
+        let copied = copy(&graph, &registry, &fields, &[source]).expect("copy");
+        assert!(copied.contains("|Source|"), "{copied}");
+        assert!(!copied.contains("|Add|"), "{copied}");
+
+        let before = graph.nodes.len();
+        let pasted = paste(&copied, &mut graph, &registry, &mut fields, (500.0, 100.0))
+            .expect("paste single");
+
+        assert_eq!(graph.nodes.len(), before + 1);
+        let new_source = pasted[0];
+        assert_ne!(new_source, source);
+        assert_eq!(graph.node(new_source).expect("node").position, (500.0, 100.0));
+        assert_eq!(fields[&new_source]["value"], "7");
+
+        let copied = copy(&graph, &registry, &fields, &[source, add]).expect("copy both");
+        let before_links = graph.links.len();
+        let pasted = paste(&copied, &mut graph, &registry, &mut fields, (0.0, 600.0))
+            .expect("paste both");
+
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(graph.links.len(), before_links + 1);
+        let added = graph
+            .links
+            .iter()
+            .find(|link| {
+                pasted.contains(&link.from.node)
+                    && pasted.contains(&link.to.node)
+                    && link.from.node != link.to.node
+            })
+            .expect("pasted link");
+        assert_ne!(added.from.node, add);
+    }
+
+    #[test]
+    fn a_broken_clipboard_pastes_nothing() {
+        let (graph, registry) = demo();
+        let mut graph = graph;
+        let mut fields = Fields::new();
+
+        let error = paste("garbage", &mut graph, &registry, &mut fields, (0.0, 0.0))
+            .expect_err("garbage");
+        assert!(!error.is_empty());
+
+        let before = graph.nodes.len();
+        paste("nodera|1\n", &mut graph, &registry, &mut fields, (0.0, 0.0))
+            .expect_err("empty");
+        assert_eq!(graph.nodes.len(), before);
     }
 }

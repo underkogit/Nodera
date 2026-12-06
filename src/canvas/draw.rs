@@ -244,7 +244,10 @@ fn draw_node(
         Some(style.paint(
             painter,
             raster,
-            Pos2::new(rect.max.x - inset, header.center().y),
+            Pos2::new(
+                rect.max.x - inset - transform.length(theme::HELP_SIZE + theme::HELP_GAP),
+                header.center().y,
+            ),
             Align2::RIGHT_CENTER,
             format!("{ms:.2} ms"),
             theme::TEXT_DIM,
@@ -298,22 +301,79 @@ fn draw_node(
                 continue;
             };
 
+            let painter = &painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+
             let offset = transform.length(PORT_RADIUS + theme::PORT_LABEL_OFFSET);
             let (anchor, x) = match kind {
                 PortKind::Input => (Align2::LEFT_CENTER, center.x + offset),
                 PortKind::Output => (Align2::RIGHT_CENTER, center.x - offset),
             };
 
-            style.paint(
-                painter,
-                raster,
-                Pos2::new(x, center.y),
-                anchor,
-                label,
-                theme::TEXT_DIM,
-            );
+            let Some(ty) = node.port_type(kind, index) else {
+                style.paint(
+                    painter,
+                    raster,
+                    Pos2::new(x, center.y),
+                    anchor,
+                    label,
+                    theme::TEXT_DIM,
+                );
+                continue;
+            };
+
+            let gap = transform.length(theme::PORT_TYPE_GAP);
+
+            match kind {
+                PortKind::Input => {
+                    let name = style.paint(
+                        painter,
+                        raster,
+                        Pos2::new(x, center.y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        theme::TEXT_DIM,
+                    );
+
+                    style.paint(
+                        painter,
+                        raster,
+                        Pos2::new(name.max.x + gap, center.y),
+                        Align2::LEFT_CENTER,
+                        format!("({ty})"),
+                        theme::TEXT_TYPE,
+                    );
+                }
+                PortKind::Output => {
+                    let ty = style.paint(
+                        painter,
+                        raster,
+                        Pos2::new(x, center.y),
+                        Align2::RIGHT_CENTER,
+                        format!("({ty})"),
+                        theme::TEXT_TYPE,
+                    );
+
+                    style.paint(
+                        painter,
+                        raster,
+                        Pos2::new(ty.min.x - gap, center.y),
+                        Align2::RIGHT_CENTER,
+                        label,
+                        theme::TEXT_DIM,
+                    );
+                }
+            }
         }
     }
+}
+
+pub fn help_rect(node: &crate::graph::Node, transform: &CanvasTransform) -> Rect {
+    let (_, _, max_x, max_y) = node.bounds();
+    let right = max_x - theme::TITLE_INSET;
+    let center = max_y - crate::graph::Node::HEADER_HEIGHT / 2.0;
+    let half = theme::HELP_SIZE / 2.0;
+
+    transform.bounds_rect((right - theme::HELP_SIZE, center - half, right, center + half))
 }
 
 fn draw_handle(

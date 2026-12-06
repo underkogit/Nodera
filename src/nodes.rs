@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::graph::{Graph, NodeId};
+use crate::graph::{Graph, NodeId, Port};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, PartialOrd, Ord)]
 pub struct KindId(pub u32);
@@ -11,8 +11,9 @@ pub struct NodeKind {
     pub id: KindId,
     pub name: String,
     pub category: String,
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
+    pub help: String,
     pub script: Option<PathBuf>,
 }
 
@@ -26,8 +27,9 @@ impl NodeKind {
 pub struct KindSpec {
     pub name: String,
     pub category: String,
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
+    pub help: String,
     pub script: Option<PathBuf>,
 }
 
@@ -36,8 +38,9 @@ impl KindSpec {
         Self {
             name: name.to_owned(),
             category: category.to_owned(),
-            inputs: inputs.iter().map(|name| (*name).to_owned()).collect(),
-            outputs: outputs.iter().map(|name| (*name).to_owned()).collect(),
+            inputs: inputs.iter().map(|name| Port::new(*name)).collect(),
+            outputs: outputs.iter().map(|name| Port::new(*name)).collect(),
+            help: String::new(),
             script: None,
         }
     }
@@ -87,6 +90,7 @@ impl NodeRegistry {
             category: spec.category,
             inputs: spec.inputs,
             outputs: spec.outputs,
+            help: spec.help,
             script: spec.script,
         });
 
@@ -98,6 +102,7 @@ impl NodeRegistry {
             existing.category = spec.category;
             existing.inputs = spec.inputs;
             existing.outputs = spec.outputs;
+            existing.help = spec.help;
             existing.script = spec.script;
             return existing.id;
         }
@@ -171,16 +176,14 @@ impl NodeRegistry {
         position: (f64, f64),
     ) -> Option<NodeId> {
         let kind = self.kind(id)?;
-        let inputs: Vec<&str> = kind.inputs.iter().map(String::as_str).collect();
-        let outputs: Vec<&str> = kind.outputs.iter().map(String::as_str).collect();
 
         Some(graph.add_node(
             id,
             kind.name.clone(),
             position,
             crate::graph::Node::default_size(),
-            &inputs,
-            &outputs,
+            &kind.inputs,
+            &kind.outputs,
         ))
     }
 }
