@@ -41,6 +41,26 @@ pub(super) fn read_file(path: &str) -> (Option<String>, Option<String>) {
     }
 }
 
+pub(super) fn read_lines(
+    path: &str,
+    trim: bool,
+    skip_empty: bool,
+) -> (Option<Vec<String>>, Option<String>) {
+    let (text, error) = read_file(path);
+    let Some(text) = text else {
+        return (None, error);
+    };
+
+    let lines = text
+        .lines()
+        .map(|line| if trim { line.trim() } else { line })
+        .filter(|line| !skip_empty || !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    (Some(lines), None)
+}
+
 pub(super) fn read_bytes(path: &str) -> (Option<Vec<u8>>, Option<String>) {
     let full = match resolve_path(path) {
         Ok(full) => full,
@@ -230,6 +250,36 @@ mod tests {
 
         assert_eq!(bytes.expect("bytes"), raw);
         assert!(error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lines_are_split_on_every_kind_of_ending() {
+        let dir = std::env::temp_dir().join(format!("nodera-io-lines-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("lines.txt");
+        fs::write(&target, "alpha\r\nbeta\n\ngamma\r\n").expect("write");
+        let path = target.to_string_lossy();
+
+        let (lines, error) = read_lines(&path, false, false);
+        assert!(error.is_none());
+        assert_eq!(
+            lines.expect("lines"),
+            vec!["alpha", "beta", "", "gamma"]
+        );
+
+        let (lines, _) = read_lines(&path, false, true);
+        assert_eq!(lines.expect("lines"), vec!["alpha", "beta", "gamma"]);
+
+        fs::write(&target, "  a  \n b\n").expect("write");
+        let (lines, _) = read_lines(&path, true, false);
+        assert_eq!(lines.expect("lines"), vec!["a", "b"]);
+
+        let (lines, error) = read_lines("definitely-not-there-nodera.txt", false, false);
+        assert!(lines.is_none());
+        assert!(error.expect("error").contains("definitely-not-there"));
 
         let _ = fs::remove_dir_all(&dir);
     }

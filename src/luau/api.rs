@@ -10,9 +10,12 @@ use super::bytes::Bytes;
 use super::decode::decode;
 use super::http;
 use super::io::{
-    list_dir, make_dir, read_bytes, read_file, remove_dir, remove_file, resolve_path, search,
-    write_file,
+    list_dir, make_dir, read_bytes, read_file, read_lines, remove_dir, remove_file, resolve_path,
+    search, write_file,
 };
+use super::list;
+use super::native;
+use super::process::Processes;
 use super::regex;
 use super::value::Value;
 
@@ -20,6 +23,7 @@ pub(super) fn install(
     lua: &Lua,
     logs: &Rc<RefCell<Vec<Log>>>,
     clock: &Arc<AtomicU64>,
+    processes: &Processes,
 ) -> mlua::Result<()> {
     let budget = Arc::clone(clock);
     let sink = Rc::clone(logs);
@@ -37,6 +41,14 @@ pub(super) fn install(
     nodera.set(
         "read_file",
         lua.create_function(|_, path: String| Ok(read_file(&path)))?,
+    )?;
+    nodera.set(
+        "read_lines",
+        lua.create_function(|lua, (path, options): (String, Option<Table>)| {
+            let trim = flag(&options, "trim");
+            let skip_empty = flag(&options, "skip_empty");
+            list_output(lua, read_lines(&path, trim, skip_empty))
+        })?,
     )?;
     nodera.set(
         "read_bytes",
@@ -225,9 +237,20 @@ pub(super) fn install(
             },
         )?,
     )?;
-    lua.globals().set("nodera", nodera)?;
+    lua.globals().set("nodera", nodera.clone())?;
+
+    list::install(lua, &nodera)?;
+    native::install(lua, &nodera, clock)?;
+    super::process::install(lua, &nodera, processes)?;
 
     Ok(())
+}
+
+fn flag(options: &Option<Table>, key: &str) -> bool {
+    options
+        .as_ref()
+        .and_then(|options| options.get::<Option<bool>>(key).ok().flatten())
+        .unwrap_or(false)
 }
 
 fn list_output(lua: &Lua, (names, error): (Option<Vec<String>>, Option<String>)) -> mlua::Result<(LuaValue, LuaValue)> {

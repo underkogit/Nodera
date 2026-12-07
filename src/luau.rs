@@ -4,6 +4,9 @@ mod decode;
 mod graph;
 mod http;
 mod io;
+mod list;
+mod native;
+mod process;
 mod regex;
 mod script;
 mod value;
@@ -17,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue, VmState};
+use rust_i18n::t;
 
 use crate::composite::{self, Composite};
 use crate::elements::{self, Element};
@@ -32,12 +36,14 @@ pub use value::Value;
 pub const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 pub const EVAL_INTERVAL: Duration = Duration::from_millis(100);
 pub const MESSAGE_TTL: Duration = Duration::from_secs(10);
+pub const PROCESS_GRACE: Duration = Duration::from_secs(30);
 const SCRIPT_BUDGET_MS: u64 = 50;
 const MAX_MESSAGES: usize = 4;
 const MAX_LOGS: usize = 500;
 const MAX_READ: u64 = 8 * 1024 * 1024;
 const MAX_NESTING: u8 = 8;
 const SCOPE_STEP: u64 = 1 << 32;
+const REPORT_LINES: usize = 12;
 
 struct Message {
     text: String,
@@ -67,6 +73,8 @@ pub struct LuauEngine {
     gates: HashMap<NodeId, bool>,
     logs: Rc<RefCell<Vec<Log>>>,
     clock: Arc<AtomicU64>,
+    processes: process::Processes,
+    drain: Option<Instant>,
     last_scan: Option<Instant>,
     last_eval: Option<Instant>,
     last_ui: Option<Instant>,
@@ -111,7 +119,9 @@ impl LuauEngine {
             skipped: HashSet::new(),
             gates: HashMap::new(),
             logs: Rc::clone(&logs),
-            clock,
+            clock: Arc::clone(&clock),
+            processes: process::Processes::new(clock),
+            drain: None,
             last_scan: None,
             last_eval: None,
             last_ui: None,
@@ -122,7 +132,7 @@ impl LuauEngine {
             nesting: 0,
         };
 
-        if let Err(error) = api::install(&engine.lua, &logs, &engine.clock) {
+        if let Err(error) = api::install(&engine.lua, &logs, &engine.clock, &engine.processes) {
             engine.fail(format!("api: {error}"));
         }
 
@@ -135,6 +145,10 @@ impl LuauEngine {
 
     pub fn script_count(&self) -> usize {
         self.scripts.len()
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     pub fn messages(&self) -> impl Iterator<Item = (&str, bool)> {
@@ -227,6 +241,9 @@ impl LuauEngine {
         self.last_eval = None;
         self.last_ui = None;
         self.revision = self.revision.wrapping_add(1);
+        self.processes.kill_all();
+        self.processes.sweep();
+        self.drain = None;
     }
 
     pub fn scan(&mut self, registry: &mut NodeRegistry, graph: &mut Graph, force: bool) -> bool {
@@ -325,6 +342,95 @@ impl LuauEngine {
 
     pub fn is_skipped(&self, id: NodeId) -> bool {
         self.skipped.contains(&id)
+    }
+
+    pub fn finish_run(&mut self) {
+        let running = self.processes.running();
+
+        if running == 0 {
+            return;
+        }
+
+        self.drain = Some(Instant::now() + PROCESS_GRACE);
+        self.notice(t!("message.process_waiting", count = running).to_string());
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    pub fn kill_processes(&mut self) {
+        self.drain = None;
+        self.processes.kill_all();
+    }
+
+    pub fn poll_processes(&mut self) {
+        let Some(until) = self.drain else {
+            return;
+        };
+
+        let running = self.processes.running();
+
+        if running > 0 && Instant::now() < until {
+            return;
+        }
+
+        self.drain = None;
+
+        let reports = self.processes.reports();
+        let mut failed = 0;
+
+        for report in &reports {
+            let code = report.code.unwrap_or(-1);
+            let text = match report.code {
+                Some(code) => t!(
+                    "message.process_done",
+                    command = report.command,
+                    code = code,
+                    ms = format!("{:.1}", report.ms)
+                )
+                .to_string(),
+                None => t!(
+                    "message.process_running",
+                    command = report.command,
+                    ms = format!("{:.1}", report.ms)
+                )
+                .to_string(),
+            };
+
+            if code != 0 {
+                failed += 1;
+            }
+
+            self.log_line(text, code != 0);
+            self.report_stream("stdout", &report.out);
+            self.report_stream("stderr", &report.err);
+        }
+
+        let text = t!(
+            "message.process_summary",
+            total = reports.len(),
+            failed = failed
+        )
+        .to_string();
+        self.notice(text);
+        self.processes.sweep();
+    }
+
+    fn report_stream(&mut self, name: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let lines: Vec<&str> = text.lines().take(REPORT_LINES).collect();
+        let skipped = text.lines().count().saturating_sub(lines.len());
+        let mut body = lines.join("\n");
+
+        if skipped > 0 {
+            body.push_str(&t!("message.process_more", count = skipped).to_string());
+        }
+
+        self.log_line(format!("{name}: {body}"), false);
     }
 
     pub fn flag(&self, id: NodeId) -> Option<bool> {
@@ -760,6 +866,12 @@ impl LuauEngine {
         self.push(text, false);
     }
 
+    fn log_line(&mut self, text: String, error: bool) {
+        let mut logs = self.logs.borrow_mut();
+        logs.push(Log { text, error });
+        trim_logs(&mut logs);
+    }
+
     fn fail(&mut self, text: String) {
         self.push(text, true);
     }
@@ -851,6 +963,42 @@ return {{
 
     fn written(dir: &Path, name: &str, source: &str) {
         fs::write(dir.join(name), source).unwrap();
+    }
+
+    #[test]
+    fn a_node_file_becomes_a_node_type_and_leaves_with_the_file() {
+        let dir = scratch("composites");
+        let file = dir.join("doubler.node");
+
+        written(
+            &dir,
+            "doubler.node",
+            "nodera-node|1\nname|Doubler\ncategory|Math\nnode|1|Group Input|0|0|170|0\nnode|2|Group Output|200|0|170|0\nlink|1|0|2|0\nfield|1|name|a\nfield|1|type|number\nfield|2|name|sum\nfield|2|type|number\n",
+        );
+
+        let mut engine = LuauEngine::new(&dir);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+
+        engine.scan(&mut registry, &mut graph, true);
+
+        let kind = registry.id_of("Doubler").expect("composite kind");
+        let spec = registry.kind(kind).expect("kind by id");
+
+        assert_eq!(spec.category, "Math");
+        assert_eq!(spec.inputs, vec![Port::typed("a", "number")]);
+        assert_eq!(spec.outputs, vec![Port::typed("sum", "number")]);
+        assert!(spec.composite.is_some());
+
+        let id = registry
+            .instantiate(&mut graph, kind, (0.0, 0.0))
+            .expect("node");
+        assert_eq!(graph.node(id).expect("node").inputs.len(), 1);
+
+        fs::remove_file(&file).unwrap();
+        engine.scan(&mut registry, &mut graph, true);
+
+        assert!(registry.id_of("Doubler").is_none());
     }
 
     fn chain(dir: &Path) -> (LuauEngine, NodeRegistry, Graph, NodeId) {
@@ -1403,5 +1551,136 @@ return {
         assert!(engine.is_skipped(inner));
         assert!(engine.is_skipped(tick));
         assert!(!engine.logs().iter().any(|(text, _)| text == "tick"));
+    }
+
+    #[test]
+    fn every_script_in_the_nodes_folder_loads() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nodes");
+        let engine = LuauEngine::new(&root);
+        let mut failures = Vec::new();
+
+        for path in script_files(&root) {
+            if let Err(error) = engine.load_script(&path) {
+                failures.push(format!("{}: {error}", path.display()));
+            }
+        }
+
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_run_waits_for_its_processes_and_reports_them() {
+        let dir = scratch("drain");
+        let mut engine = LuauEngine::new(&dir);
+
+        engine
+            .lua
+            .load("nodera.spawn('cmd', {'/C', 'echo drained'})")
+            .exec()
+            .expect("spawn");
+
+        engine.finish_run();
+        assert!(engine.is_draining());
+
+        for _ in 0..400 {
+            engine.poll_processes();
+
+            if !engine.is_draining() {
+                break;
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(!engine.is_draining());
+
+        let logs = engine.logs();
+        assert!(
+            logs.iter().any(|(text, _)| text.contains("exit 0")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(text, _)| text.contains("drained")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn every_node_script_in_the_repository_runs() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nodes");
+        let dir = scratch("lines");
+        let file = dir.join("lines.txt");
+        fs::write(&file, "alpha\nbeta\ngamma\n").expect("file");
+
+        let mut engine = LuauEngine::new(&root);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+
+        engine.scan(&mut registry, &mut graph, true);
+
+        let kind = registry.id_of("Read Lines").expect("Read Lines");
+        let id = registry
+            .instantiate(&mut graph, kind, (0.0, 0.0))
+            .expect("node");
+        engine.set_field(id, "path", file.to_string_lossy());
+        engine.set_field(id, "limit", "2");
+        engine.evaluate(&graph, &registry, true);
+
+        let outputs = engine.outputs.get(&id).expect("outputs");
+        assert_eq!(outputs[1], Value::Number(2.0));
+        assert_eq!(outputs[2], Value::Bool(true));
+        assert_eq!(
+            outputs[0],
+            Value::List(std::sync::Arc::new(vec![
+                Value::Text("alpha".to_owned()),
+                Value::Text("beta".to_owned()),
+            ]))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_run_process_node_reports_the_code_of_the_program_it_started() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nodes");
+        let mut engine = LuauEngine::new(&root);
+        let mut registry = NodeRegistry::with_builtins();
+        let mut graph = Graph::new();
+
+        engine.scan(&mut registry, &mut graph, true);
+
+        let kind = registry.id_of("Run Process").expect("Run Process");
+        let id = registry
+            .instantiate(&mut graph, kind, (0.0, 0.0))
+            .expect("node");
+        engine.set_field(id, "command", "cmd");
+        engine.set_field(id, "args", "/C exit 4");
+        engine.evaluate(&graph, &registry, true);
+
+        let outputs = engine.outputs.get(&id).expect("outputs");
+        assert_eq!(outputs[0], Value::Number(4.0));
+        assert_eq!(outputs[3], Value::Bool(false));
+        assert_eq!(outputs[4], Value::Bool(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_kills_the_processes_of_the_run() {
+        let dir = scratch("kill");
+        let mut engine = LuauEngine::new(&dir);
+
+        engine
+            .lua
+            .load("nodera.spawn('cmd', {'/C', 'ping -n 30 127.0.0.1 > nul'})")
+            .exec()
+            .expect("spawn");
+
+        engine.finish_run();
+        assert!(engine.is_draining());
+
+        engine.kill_processes();
+
+        assert!(!engine.is_draining());
+        assert_eq!(engine.processes.running(), 0);
     }
 }

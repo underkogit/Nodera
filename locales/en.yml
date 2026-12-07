@@ -84,3 +84,9 @@ message:
   pasted: "pasted %{count} node(s)"
   paste_empty: clipboard is empty
   node_saved: "node %{name} saved: %{path}"
+  node_outside: "node %{name} saved outside the nodes folder: %{path} — move it under nodes/ to get the type in the palette"
+  process_waiting: "waiting for %{count} process(es) to finish"
+  process_done: "%{command} → exit %{code} in %{ms} ms"
+  process_running: "%{command} → still running after %{ms} ms"
+  process_summary: "processes: %{total} finished, %{failed} failed"
+  process_more: "… and %{count} more line(s)"

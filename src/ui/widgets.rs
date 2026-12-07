@@ -3,21 +3,24 @@ use egui::{
     WidgetText,
 };
 
-const BUTTON_SIZE: Vec2 = Vec2::new(64.0, 28.0);
+const BUTTON_SIZE: Vec2 = Vec2::new(64.0, 32.0);
 const MENU_WIDTH: f32 = 240.0;
-const MENU_ROW: f32 = 26.0;
+const MENU_ROW: f32 = 28.0;
 const MARKER_WIDTH: f32 = 14.0;
 const CHECK: &str = "✓";
-const CORNER_RADIUS: u8 = 3;
-const TEXT_SIZE: f32 = 16.0;
-const BUTTON_BG: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
-const BUTTON_BG_HOVER: Color32 = Color32::from_rgb(0x28, 0x2b, 0x31);
-const BUTTON_BG_PRESSED: Color32 = Color32::from_rgb(0x15, 0x16, 0x19);
-const BUTTON_BG_ACTIVE: Color32 = Color32::from_rgb(0x22, 0x2a, 0x37);
-const BUTTON_STROKE: Color32 = Color32::from_rgb(0x32, 0x35, 0x3c);
-const BUTTON_TEXT: Color32 = Color32::from_rgb(0xf5, 0xf5, 0xf6);
-const SHORTCUT_TEXT: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x94);
-const TEXT_MARGIN: Vec2 = Vec2::new(8.0, 5.0);
+const CORNER_RADIUS: u8 = 0;
+const TEXT_SIZE: f32 = 14.0;
+
+const BUTTON_BG: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1f);
+const BUTTON_BG_HOVER: Color32 = Color32::from_rgb(0x27, 0x27, 0x2c);
+const BUTTON_BG_PRESSED: Color32 = Color32::from_rgb(0x22, 0x22, 0x27);
+const BUTTON_BG_ACTIVE: Color32 = Color32::from_rgb(0x27, 0x27, 0x2c);
+
+const BUTTON_STROKE: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x40);
+const BUTTON_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
+const SHORTCUT_TEXT: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
+
+const TEXT_MARGIN: Vec2 = Vec2::new(10.0, 6.0);
 const DOT_SIZE: f32 = 8.0;
 
 pub fn button(ui: &mut egui::Ui, label: &str) -> Response {
@@ -25,11 +28,12 @@ pub fn button(ui: &mut egui::Ui, label: &str) -> Response {
     let galley = text.into_galley(ui, None, f32::INFINITY, FontSelection::Default);
 
     let desired = Vec2::new(
-        BUTTON_SIZE.x.max(galley.size().x + TEXT_MARGIN.x),
-        BUTTON_SIZE.y.max(galley.size().y + TEXT_MARGIN.y),
+        BUTTON_SIZE.x.max(galley.size().x + TEXT_MARGIN.x * 2.0),
+        BUTTON_SIZE.y.max(galley.size().y + TEXT_MARGIN.y * 2.0),
     );
 
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
     let fill = if response.is_pointer_button_down_on() {
         BUTTON_BG_PRESSED
     } else if response.hovered() {
@@ -60,12 +64,14 @@ pub fn status(ui: &mut egui::Ui, label: &str, color: Color32) {
 
     ui.painter()
         .circle_filled(rect.center(), DOT_SIZE * 0.5, color);
+
     ui.add_space(TEXT_MARGIN.x * 0.5);
     ui.label(RichText::new(label).size(TEXT_SIZE).color(SHORTCUT_TEXT));
 }
 
 pub fn action(ui: &mut egui::Ui, label: &str, shortcut: &str, active: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(MENU_WIDTH, MENU_ROW), Sense::click());
+
     let painter = ui.painter_at(rect);
 
     let fill = if active {
@@ -130,10 +136,12 @@ pub fn menu_button<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Response {
     let rest = ui.style().visuals.widgets.clone();
+
     let button = egui::Button::new(WidgetText::from(
         RichText::new(label).size(TEXT_SIZE).color(BUTTON_TEXT),
     ))
     .fill(BUTTON_BG)
+    .stroke(Stroke::new(1.0, BUTTON_STROKE))
     .corner_radius(CORNER_RADIUS)
     .min_size(BUTTON_SIZE);
 

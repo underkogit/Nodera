@@ -1,0 +1,13 @@
+nodera-node|1
+name|my_node
+category|Group
+node|2|Add|-50.461814880371094|41.301361083984375|170|105
+node|3|Output|163.9984588623047|56.61609649658203|170|62
+node|5|Group Input|-500.62457275390625|31.243003845214844|170|62
+field|5|type|number
+node|6|Group Input|-500.7467346191406|-112.46397638320923|170|62
+field|6|name|ееее
+field|6|type|number
+link|2|0|3|0
+link|5|0|2|0
+link|6|0|2|1

@@ -15,7 +15,7 @@ struct Row {
 pub fn bar(app: &mut NoderaApp, ui: &mut egui::Ui) -> egui::Rect {
     let size = row_size(app, ui);
 
-    ui.add_space(PAD);
+        ui.add_space(PAD);
 
     let row = ui
         .vertical_centered(|ui| {

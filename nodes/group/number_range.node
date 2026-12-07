@@ -1,0 +1,20 @@
+nodera-node|1
+name|Number Range
+category|Group
+node|1|Group Input|0|0|170|0
+node|2|Group Input|0|-120|170|0
+node|3|Group Input|0|-240|170|0
+node|4|Clamp|300|0|170|0
+node|5|Group Output|600|0|170|0
+link|1|0|4|0
+link|2|0|4|1
+link|3|0|4|2
+link|4|0|5|0
+field|1|name|value
+field|1|type|number
+field|2|name|low
+field|2|type|number
+field|3|name|high
+field|3|type|number
+field|5|name|result
+field|5|type|number

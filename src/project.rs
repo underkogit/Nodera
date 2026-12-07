@@ -14,7 +14,7 @@ pub const ATTRS: [&str; 3] = ["name", "category", "help"];
 
 pub type Fields = HashMap<NodeId, BTreeMap<String, String>>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SavedNode {
     pub id: NodeId,
     pub kind: String,
@@ -22,7 +22,7 @@ pub struct SavedNode {
     pub size: (f64, f64),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SavedLink {
     pub from: NodeId,
     pub from_index: usize,
@@ -30,7 +30,7 @@ pub struct SavedLink {
     pub to_index: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SavedField {
     pub node: NodeId,
     pub key: String,

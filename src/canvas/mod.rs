@@ -117,6 +117,12 @@ impl CVanvas {
             self.engine.refresh_ui(&self.graph, &self.registry, false);
         }
 
+        self.engine.poll_processes();
+
+        if self.engine.is_draining() {
+            ui.ctx().request_repaint();
+        }
+
         self.textures.poll(ui.ctx());
         self.sync_bodies();
         self.text_raster.begin_frame();
@@ -464,7 +470,7 @@ impl CVanvas {
                 continue;
             };
 
-            let input = match kind.name.as_str() {
+            let emits = match kind.name.as_str() {
                 crate::composite::INPUT => true,
                 crate::composite::OUTPUT => false,
                 _ => continue,
@@ -474,7 +480,7 @@ impl CVanvas {
                 .engine
                 .field(node.id, "name")
                 .filter(|name| !name.is_empty())
-                .unwrap_or(if input { "in" } else { "out" })
+                .unwrap_or(if emits { "in" } else { "out" })
                 .to_owned();
             let ty = self
                 .engine
@@ -482,10 +488,10 @@ impl CVanvas {
                 .unwrap_or_default()
                 .to_owned();
             let port = Port::typed(name, ty);
-            let slot = if input {
-                &mut node.inputs
-            } else {
+            let slot = if emits {
                 &mut node.outputs
+            } else {
+                &mut node.inputs
             };
 
             if slot.len() != 1 || slot[0] != port {
@@ -495,8 +501,28 @@ impl CVanvas {
     }
 
     pub fn group_selection(&mut self) {
+        if !self.require_selection() {
+            return;
+        }
+
+        let Some(path) = dialog::pick_node_target() else {
+            return;
+        };
+
+        self.save_selection(&path);
+    }
+
+    fn require_selection(&mut self) -> bool {
         if self.state.selection.is_empty() {
             self.engine.notify(t!("message.nothing_selected").to_string());
+            return false;
+        }
+
+        true
+    }
+
+    pub fn save_selection(&mut self, path: &Path) {
+        if !self.require_selection() {
             return;
         }
 
@@ -510,12 +536,8 @@ impl CVanvas {
             }
         }
 
-        let Some(path) = dialog::pick_node_target() else {
-            return;
-        };
-
-        let name = crate::composite::name_of(&path);
-        let category = crate::composite::category_of(&path);
+        let name = crate::composite::name_of(path);
+        let category = crate::composite::category_of(path);
 
         let saved = crate::composite::save(
             &self.graph,
@@ -524,23 +546,42 @@ impl CVanvas {
             &keep,
             &name,
             &category,
-            &path,
+            path,
         );
 
         match saved {
             Ok(()) => {
                 self.engine.scan(&mut self.registry, &mut self.graph, true);
-                self.engine.notify(
-                    t!(
-                        "message.node_saved",
-                        name = name,
-                        path = path.display().to_string()
-                    )
-                    .to_string(),
-                );
+
+                if self.under_nodes(path) {
+                    self.engine.notify(
+                        t!(
+                            "message.node_saved",
+                            name = name,
+                            path = path.display().to_string()
+                        )
+                        .to_string(),
+                    );
+                } else {
+                    self.engine.notify(
+                        t!(
+                            "message.node_outside",
+                            name = name,
+                            path = path.display().to_string()
+                        )
+                        .to_string(),
+                    );
+                }
             }
             Err(error) => self.engine.report(error),
         }
+    }
+
+    fn under_nodes(&self, path: &Path) -> bool {
+        std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(self.engine.root()).ok())
+            .is_some_and(|(file, root)| file.starts_with(root))
     }
 
     pub fn play(&mut self) {
@@ -554,6 +595,7 @@ impl CVanvas {
 
     pub fn stop(&mut self) {
         self.state.finish_run();
+        self.engine.kill_processes();
     }
 
     pub fn close(&mut self) {
@@ -578,6 +620,7 @@ impl CVanvas {
         loop {
             if self.state.run.as_ref().is_some_and(Run::done) {
                 self.state.finish_run();
+                self.engine.finish_run();
                 return;
             }
 
@@ -1046,9 +1089,276 @@ mod tests {
         assert!(!canvas.state.is_running());
     }
 
+    const DOUBLER: &str = "\
+nodera-node|1
+name|Doubler
+category|Math
+node|1|Group Input|0|0|170|0
+node|2|Add|200|0|170|0
+node|3|Group Input|0|-120|170|0
+node|4|Group Output|400|0|170|0
+link|1|0|2|0
+link|3|0|2|1
+link|2|0|4|0
+field|1|name|a
+field|1|type|number
+field|3|name|b
+field|3|type|number
+field|4|name|sum
+field|4|type|number
+";
+
+    fn grouped(canvas: &mut CVanvas, text: &str) -> KindId {
+        let composite = crate::composite::parse(text, "test").expect("composite");
+        canvas.registry.register(crate::composite::spec(composite))
+    }
+
     #[test]
-    fn node_ui_is_rebuilt_only_when_something_changed() {
+    fn a_grouped_node_runs_the_graph_inside_it() {
+        let mut canvas = CVanvas::new();
+        let kind = grouped(&mut canvas, DOUBLER);
+
+        assert!(canvas.registry.kind(kind).expect("kind").help.contains("Add"));
+
+        let group = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("group node");
+        let group_node = canvas.graph.node(group).expect("group");
+
+        assert_eq!(group_node.title, "Doubler");
+        assert_eq!(group_node.inputs[0], Port::typed("a", "number"));
+        assert_eq!(group_node.inputs[1], Port::typed("b", "number"));
+        assert_eq!(group_node.outputs, vec![Port::typed("sum", "number")]);
+        assert!(!group_node.container);
+
+        let number = canvas.registry.id_of("Number").expect("Number script");
+        let left = canvas
+            .registry
+            .instantiate(&mut canvas.graph, number, (-400.0, 0.0))
+            .expect("left");
+        let right = canvas
+            .registry
+            .instantiate(&mut canvas.graph, number, (-400.0, -200.0))
+            .expect("right");
+        let output = canvas.registry.id_of("Output").expect("Output script");
+        let sink = canvas
+            .registry
+            .instantiate(&mut canvas.graph, output, (400.0, 0.0))
+            .expect("sink");
+
+        canvas.engine.set_field(left, "value", "3");
+        canvas.engine.set_field(right, "value", "4");
+        canvas.graph.link(left, 0, group, 0);
+        canvas.graph.link(right, 0, group, 1);
+        canvas.graph.link(group, 0, sink, 0);
+
+        canvas.play();
+
+        let lines = canvas.engine.lines(sink);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, "value");
+        assert_eq!(lines[0].1, Value::Number(7.0));
+        assert!(canvas.engine.duration(group).is_some());
+
+        let errors: Vec<String> = canvas
+            .engine
+            .messages()
+            .filter(|(_, error)| *error)
+            .map(|(text, _)| text.to_owned())
+            .collect();
+
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_group_keeps_the_defaults_of_the_nodes_inside_it() {
+        let mut canvas = CVanvas::new();
+        let kind = grouped(
+            &mut canvas,
+            "nodera-node|1\nname|Reader\nnode|1|Group Output|0|0|170|0\nnode|2|Text Case|200|0|170|0\nlink|2|0|1|0\nfield|2|text|hello\nfield|2|mode|upper\n",
+        );
+        let group = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("group");
+        let output = canvas.registry.id_of("Output").expect("Output script");
+        let sink = canvas
+            .registry
+            .instantiate(&mut canvas.graph, output, (300.0, 0.0))
+            .expect("sink");
+
+        canvas.graph.link(group, 0, sink, 0);
+        canvas.play();
+
+        let lines = canvas.engine.lines(sink);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, Value::Text("HELLO".to_owned()));
+    }
+
+    #[test]
+    fn a_group_input_shows_the_parameter_it_declares() {
         let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let kind = canvas
+            .registry
+            .id_of(crate::composite::INPUT)
+            .expect("Group Input script");
+        let input = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("input node");
+
+        frame(&mut canvas, &ctx, Vec::new());
+        assert_eq!(
+            canvas.graph.node(input).expect("node").outputs,
+            vec![Port::typed("in", "")]
+        );
+
+        let elements = canvas.engine.elements(input);
+        assert!(
+            elements
+                .iter()
+                .any(|element| matches!(element, Element::TextInput { key, .. } if key == "name")),
+            "{elements:?}"
+        );
+        assert!(
+            elements.iter().any(|element| matches!(element, Element::Select { key, options, .. } if key == "type" && options.len() == 5)),
+            "{elements:?}"
+        );
+
+        canvas.engine.set_field(input, "name", "a");
+        canvas.engine.set_field(input, "type", "number");
+        frame(&mut canvas, &ctx, Vec::new());
+
+        assert_eq!(
+            canvas.graph.node(input).expect("node").outputs,
+            vec![Port::typed("a", "number")]
+        );
+    }
+
+    #[test]
+    fn a_group_that_contains_itself_stops_at_the_depth_limit() {
+        let mut canvas = CVanvas::new();
+        let kind = grouped(
+            &mut canvas,
+            "nodera-node|1\nname|Loop\nnode|1|Loop|0|0|170|0\nnode|2|Group Output|200|0|170|0\nlink|1|0|2|0\n",
+        );
+        let looped = canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (0.0, 0.0))
+            .expect("looped group");
+        let output = canvas.registry.id_of("Output").expect("Output script");
+        let sink = canvas
+            .registry
+            .instantiate(&mut canvas.graph, output, (300.0, 0.0))
+            .expect("sink");
+
+        canvas.graph.link(looped, 0, sink, 0);
+        canvas.play();
+
+        let errors: Vec<String> = canvas
+            .engine
+            .messages()
+            .filter(|(_, error)| *error)
+            .map(|(text, _)| text.to_owned())
+            .collect();
+
+        assert!(
+            errors.iter().any(|error| error.contains("deep")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_selection_is_saved_as_a_node_file() {
+        let mut canvas = CVanvas::new();
+        let input = canvas
+            .registry
+            .id_of(crate::composite::INPUT)
+            .expect("Group Input script");
+        let add = canvas.registry.id_of("Add").expect("Add script");
+        let output = canvas
+            .registry
+            .id_of(crate::composite::OUTPUT)
+            .expect("Group Output script");
+
+        let input = canvas
+            .registry
+            .instantiate(&mut canvas.graph, input, (-300.0, 0.0))
+            .expect("input");
+        let add = canvas
+            .registry
+            .instantiate(&mut canvas.graph, add, (0.0, 0.0))
+            .expect("add");
+        let output = canvas
+            .registry
+            .instantiate(&mut canvas.graph, output, (300.0, 0.0))
+            .expect("output");
+
+        canvas.graph.link(input, 0, add, 0);
+        canvas.graph.link(add, 0, output, 0);
+        canvas.engine.set_field(input, "name", "seed");
+        canvas.engine.set_field(input, "type", "number");
+        canvas.engine.set_field(output, "name", "result");
+        canvas.engine.set_field(output, "type", "number");
+
+        canvas.state.select_only(input);
+        canvas.state.selection.push(add);
+        canvas.state.selection.push(output);
+
+        let path = std::path::PathBuf::from(".build")
+            .join("canvas-tests")
+            .join("saved.node");
+        let _ = std::fs::remove_file(&path);
+        canvas.save_selection(&path);
+
+        let composite = crate::composite::load(&path).expect("saved node");
+
+        assert_eq!(composite.name, "saved");
+        assert_eq!(composite.inputs, vec![Port::typed("seed", "number")]);
+        assert_eq!(composite.outputs, vec![Port::typed("result", "number")]);
+        assert_eq!(composite.links.len(), 2);
+
+        let messages: Vec<String> = canvas
+            .engine
+            .messages()
+            .map(|(text, _)| text.to_owned())
+            .collect();
+
+        assert!(
+            messages.iter().any(|text| text.contains("nodes folder")),
+            "{messages:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_shipped_example_group_is_loaded_from_the_nodes_folder() {
+        let canvas = CVanvas::new();
+        let kind = canvas
+            .registry
+            .id_of("Number Range")
+            .expect("nodes/group/number_range.node");
+        let spec = canvas.registry.kind(kind).expect("kind by id");
+
+        assert_eq!(spec.category, "Group");
+        assert_eq!(
+            spec.inputs,
+            vec![
+                Port::typed("value", "number"),
+                Port::typed("low", "number"),
+                Port::typed("high", "number")
+            ]
+        );
+        assert_eq!(spec.outputs, vec![Port::typed("result", "number")]);
+        assert!(spec.composite.is_some());
+        assert!(spec.help.contains("Clamp"), "{}", spec.help);
+    }
+
+    #[test]
+    fn node_ui_is_rebuilt_only_when_something_changed() {        let ctx = egui::Context::default();
         let mut canvas = CVanvas::new();
 
         let append = canvas
@@ -2375,6 +2685,38 @@ mod tests {
             texts.iter().filter(|text| text.as_str() == "?").count(),
             canvas.graph.nodes.len()
         );
+    }
+
+    #[test]
+    fn a_group_node_prints_the_parameters_it_was_grouped_with() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+        let kind = canvas
+            .registry
+            .id_of("Number Range")
+            .expect("nodes/group/number_range.node");
+
+        canvas
+            .registry
+            .instantiate(&mut canvas.graph, kind, (-30.0, 0.0))
+            .expect("group node");
+
+        let output = frame(&mut canvas, &ctx, Vec::new());
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+
+        for label in ["Number Range", "low", "high"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "{label} missing: {texts:?}"
+            );
+        }
     }
 
     #[test]

@@ -39,7 +39,10 @@ pub struct Scope {
 
 pub fn spec(composite: Composite) -> KindSpec {
     let help = if composite.help.is_empty() {
-        t!("node.group_help", list = summary(&composite)).to_string()
+        match summary(&composite) {
+            list if list.is_empty() => DEFAULT_CATEGORY.to_owned(),
+            list => t!("node.group_help", list = list).to_string(),
+        }
     } else {
         composite.help.clone()
     };
@@ -65,6 +68,7 @@ pub fn load(path: &Path) -> Result<Composite, String> {
     Ok(composite)
 }
 
+#[cfg(test)]
 pub fn parse(text: &str, label: &str) -> Result<Composite, String> {
     let project = project::parse(text, label)?;
     Ok(from_project(
@@ -145,10 +149,17 @@ fn from_project(project: Project, fallback_name: &str, fallback_category: &str) 
             .map(|(_, value)| value.clone())
     };
 
-    let ins = parameters(&project.nodes, INPUT);
-    let outs = parameters(&project.nodes, OUTPUT);
-    let inputs = ports_of(&ins, &project.fields, "in");
-    let outputs = ports_of(&outs, &project.fields, "out");
+    let (inputs, outputs, ins, outs) = {
+        let ins = parameters(&project.nodes, INPUT);
+        let outs = parameters(&project.nodes, OUTPUT);
+
+        (
+            ports_of(&ins, &project.fields, "in"),
+            ports_of(&outs, &project.fields, "out"),
+            ins.iter().map(|node| node.id).collect::<Vec<NodeId>>(),
+            outs.iter().map(|node| node.id).collect::<Vec<NodeId>>(),
+        )
+    };
 
     Composite {
         path: PathBuf::new(),
@@ -160,8 +171,8 @@ fn from_project(project: Project, fallback_name: &str, fallback_category: &str) 
         nodes: project.nodes,
         links: project.links,
         fields: project.fields,
-        ins: ins.iter().map(|node| node.id).collect(),
-        outs: outs.iter().map(|node| node.id).collect(),
+        ins,
+        outs,
     }
 }
 
@@ -216,7 +227,7 @@ fn summary(composite: &Composite) -> String {
         .collect();
 
     if names.is_empty() {
-        return DEFAULT_CATEGORY.to_owned();
+        return String::new();
     }
 
     names.join(", ")
@@ -449,7 +460,11 @@ field|3|name|in
         )
         .expect("parse");
 
-        let error = scope(&composite, &registry, 1 << 32).expect_err("ghost");
+        let error = match scope(&composite, &registry, 1 << 32) {
+            Ok(_) => panic!("an unknown inner type must not build a scope"),
+            Err(error) => error,
+        };
+
         assert!(error.contains("Ghost"), "{error}");
     }
 

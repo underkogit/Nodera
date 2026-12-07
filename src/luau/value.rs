@@ -77,8 +77,15 @@ impl Value {
     }
 }
 
-fn item_text(value: &Value) -> String {
+pub(super) fn number_of(value: &LuaValue) -> Option<f64> {
     match value {
+        LuaValue::Integer(value) => Some(*value as f64),
+        LuaValue::Number(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn item_text(value: &Value) -> String {    match value {
         Value::List(_) => value.text(),
         Value::Bytes(data) => format!("{} bytes", data.len()),
         Value::Text(text) => text.clone(),

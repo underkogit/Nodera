@@ -1,0 +1,22 @@
+nodera|1
+node|2|Add|-30|0|170|84
+node|3|Output|200|40|170|62
+node|1|Source|-260|40|170|106
+node|11|Group Input|-589.3968811035156|-264.4456024169922|170|62
+field|11|name|ARGS
+field|11|type|string
+node|12|Group Output|108.83102416992188|-256.0402297973633|170|135.5
+field|12|name|CODE
+field|12|type|string
+node|13|Group Output|111.33203887939453|-401.5128860473633|170|135.5
+field|13|name|STDOUT
+field|13|type|string
+node|4|Run Process|-309.2773208618164|-494.7182197570801|227.32405853271484|365.5
+field|4|args|
+field|4|command|ffmpeg
+field|4|timeout|10000
+link|1|0|2|0
+link|2|0|3|0
+link|11|0|4|1
+link|4|0|12|0
+link|4|1|13|0

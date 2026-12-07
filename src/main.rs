@@ -112,7 +112,18 @@ mod tests {
         assert_eq!(t!("menu.snap_size"), "Snap size");
         assert_eq!(t!("console.title"), "Console");
         assert_eq!(t!("canvas.add_node"), "Add node");
+        assert_eq!(t!("canvas.group", count = 2), "Group 2 node(s) into a node…");
         assert_eq!(t!("palette.no_matches"), "no matches");
+        assert_eq!(t!("dialog.node_filter"), "Nodera node");
+        assert_eq!(t!("node.group_help", list = "Add"), "Grouped nodes: Add");
+        assert_eq!(
+            t!("error.group_type", name = "Ghost"),
+            "group node: unknown node type Ghost"
+        );
+        assert_eq!(
+            t!("message.node_saved", name = "Doubler", path = "nodes/group/d.node"),
+            "node Doubler saved: nodes/group/d.node"
+        );
         assert!(t!("error.not_project", at = "a").contains("Nodera"));
         assert_eq!(t!("message.project_opened"), "project opened");
         assert_eq!(&*rust_i18n::locale(), "en");
