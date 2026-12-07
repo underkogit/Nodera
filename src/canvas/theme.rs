@@ -117,7 +117,7 @@ pub const TITLE_INSET: f64 = 8.0;
 /// Внутренний отступ полей и виджетов от края ноды — 3 px.
 pub const FIELD_INSET: f64 = 3.0;
 /// Радиус фона внутренней области ноды в базовом масштабе — 73 px.
-pub const BODY_RADIUS: f32 = 73.0;
+pub const BODY_RADIUS: f32 = 0.0;
 /// Радиус скругления мелких элементов внутри ноды (поля, дорожки, плашки) — 2 px.
 pub const ELEMENT_RADIUS: f32 = 2.0;
 
