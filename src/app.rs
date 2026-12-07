@@ -70,49 +70,146 @@ fn forward_to_text_edit(ctx: &egui::Context, copy: bool, cut: bool, paste: bool)
     }
 }
 
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn system_text() -> Option<String> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     clipboard.get_text().ok().filter(|text| !text.is_empty())
 }
 
-pub struct NoderaApp {
+pub struct Tab {
     pub canvas: CVanvas,
     pub project: Option<PathBuf>,
+}
+
+impl Tab {
+    fn new() -> Self {
+        Self {
+            canvas: CVanvas::new(),
+            project: None,
+        }
+    }
+}
+
+pub struct NoderaApp {
+    tabs: Vec<Tab>,
+    active: usize,
     pub console: bool,
     centered: bool,
     closing: bool,
+    styled: bool,
+    darkened: bool,
 }
 
 impl NoderaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        ui::fonts::install(&cc.egui_ctx);
+        let mut app = Self::fresh();
 
+        app.install(&cc.egui_ctx);
+        app
+    }
+
+    fn fresh() -> Self {
         Self {
-            canvas: CVanvas::new(),
-            project: None,
+            tabs: vec![Tab::new()],
+            active: 0,
             console: false,
             centered: false,
             closing: false,
+            styled: false,
+            darkened: false,
         }
+    }
+
+    pub fn install(&mut self, ctx: &egui::Context) {
+        ui::fonts::install(ctx);
+        ctx.set_theme(egui::ThemePreference::Dark);
+        ctx.all_styles_mut(|style| *style = ui::theme::style());
+        self.styled = true;
     }
 
     #[cfg(test)]
     pub fn headless() -> Self {
         Self {
-            canvas: CVanvas::new(),
-            project: None,
             console: true,
-            centered: false,
-            closing: false,
+            ..Self::fresh()
         }
     }
 
+    pub fn canvas(&self) -> &CVanvas {
+        &self.tabs[self.active].canvas
+    }
+
+    pub fn canvas_mut(&mut self) -> &mut CVanvas {
+        &mut self.tabs[self.active].canvas
+    }
+
+    pub fn project(&self) -> Option<&Path> {
+        self.tabs[self.active].project.as_deref()
+    }
+
+    pub fn set_project(&mut self, path: Option<PathBuf>) {
+        self.tabs[self.active].project = path;
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active
+    }
+
+    pub fn tab_title(&self, index: usize) -> String {
+        self.tabs
+            .get(index)
+            .and_then(|tab| tab.project.as_ref())
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| t!("tab.untitled").to_string())
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn new_tab(&mut self) {
+        self.tabs.push(Tab::new());
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+
+        let mut tab = self.tabs.remove(index);
+
+        tab.canvas.stop();
+
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new());
+            self.active = 0;
+            return;
+        }
+
+        if self.active > index {
+            self.active -= 1;
+        }
+
+        self.active = self.active.min(self.tabs.len() - 1);
+    }
+
     pub fn can_undo(&self) -> bool {
-        self.canvas.history.can_undo()
+        self.canvas().history.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.canvas.history.can_redo()
+        self.canvas().history.can_redo()
     }
 
     pub fn perform(&mut self, action: Action) {
@@ -122,17 +219,19 @@ impl NoderaApp {
             Action::Save => self.save(None),
             Action::SaveAs => self.save_as(),
             Action::Undo => {
-                self.canvas.undo();
+                self.canvas_mut().undo();
             }
             Action::Redo => {
-                self.canvas.redo();
+                self.canvas_mut().redo();
             }
             Action::ToggleConsole => self.console = !self.console,
             Action::ToggleSnapPosition => {
-                self.canvas.state.snap_position = !self.canvas.state.snap_position;
+                let snap = self.canvas().state.snap_position;
+                self.canvas_mut().state.snap_position = !snap;
             }
             Action::ToggleSnapSize => {
-                self.canvas.state.snap_size = !self.canvas.state.snap_size;
+                let snap = self.canvas().state.snap_size;
+                self.canvas_mut().state.snap_size = !snap;
             }
             Action::Exit => self.closing = true,
         }
@@ -140,33 +239,67 @@ impl NoderaApp {
 
     pub fn open(&mut self) {
         if let Some(path) = dialog::pick_project() {
-            self.load(&path);
+            self.open_file(path);
         }
     }
 
-    pub fn close(&mut self) {
-        self.canvas.close();
-        self.project = None;
+    pub fn open_file(&mut self, path: PathBuf) {
+        if let Some(index) = self.tab_with(&path) {
+            self.select_tab(index);
 
-        self.canvas
+            self.canvas_mut().engine.notify(
+                t!("message.project_focused", path = path.display().to_string()).to_string(),
+            );
+
+            return;
+        }
+
+        if !self.active_tab_is_pristine() {
+            self.new_tab();
+        }
+
+        self.load(&path);
+    }
+
+    fn active_tab_is_pristine(&self) -> bool {
+        let tab = &self.tabs[self.active];
+
+        tab.project.is_none() && !tab.canvas.history.can_undo()
+    }
+
+    fn tab_with(&self, path: &Path) -> Option<usize> {
+        let target = canonical(path);
+
+        self.tabs
+            .iter()
+            .position(|tab| tab.project.as_deref().is_some_and(|open| canonical(open) == target))
+    }
+
+    pub fn close(&mut self) {
+        self.canvas_mut().close();
+        self.set_project(None);
+
+        self.canvas_mut()
             .engine
             .notify(t!("message.project_closed").to_string());
     }
 
     pub fn save(&mut self, path: Option<PathBuf>) {
-        let Some(target) = path.or_else(|| self.project.clone()).or_else(dialog::pick_project_target)
+        let Some(target) = path
+            .or_else(|| self.project().map(Path::to_path_buf))
+            .or_else(dialog::pick_project_target)
         else {
             return;
         };
 
-        match self.canvas.save_project(&target) {
+        match self.canvas().save_project(&target) {
             Ok(()) => {
-                self.project = Some(target.clone());
-                self.canvas.engine.notify(
+                self.set_project(Some(target.clone()));
+                self.canvas_mut().engine.notify(
                     t!("message.project_saved", path = target.display().to_string()).to_string(),
                 );
             }
-            Err(error) => self.canvas.engine.report(error),
+            Err(error) => self.canvas_mut().engine.report(error),
         }
     }
 
@@ -179,14 +312,14 @@ impl NoderaApp {
     }
 
     pub fn load(&mut self, path: &Path) {
-        match self.canvas.load_project(path) {
+        match self.canvas_mut().load_project(path) {
             Ok(()) => {
-                self.project = Some(path.to_path_buf());
-                self.canvas
+                self.set_project(Some(path.to_path_buf()));
+                self.canvas_mut()
                     .engine
                     .notify(t!("message.project_opened").to_string());
             }
-            Err(error) => self.canvas.engine.report(error),
+            Err(error) => self.canvas_mut().engine.report(error),
         }
     }
 
@@ -218,11 +351,11 @@ impl NoderaApp {
         }
 
         if redo || redo_alt {
-            self.canvas.redo();
+            self.canvas_mut().redo();
         }
 
         if undo {
-            self.canvas.undo();
+            self.canvas_mut().undo();
         }
 
         let (copy, cut, paste, select_all) = ctx.input_mut(|input| {
@@ -240,26 +373,31 @@ impl NoderaApp {
         }
 
         if copy {
-            self.canvas.copy_selection();
+            self.canvas_mut().copy_selection();
         }
 
         if cut {
-            self.canvas.cut_selection();
+            self.canvas_mut().cut_selection();
         }
 
         if paste {
-            self.canvas.paste_clipboard();
+            self.canvas_mut().paste_clipboard();
         }
 
         if select_all {
-            self.canvas.select_all();
+            self.canvas_mut().select_all();
         }
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::default().fill(WINDOW_BG).show(ui, |ui| {
+        if !self.styled {
+            self.install(ui.ctx());
+        }
+
+        egui::Frame::default().fill(ui::theme::BG).show(ui, |ui| {
             egui::Panel::top("menu")
                 .resizable(false)
+                .frame(ui::top::frame())
                 .show(ui, |ui| ui::top::bar(self, ui));
 
             egui::Panel::bottom("transport")
@@ -269,16 +407,38 @@ impl NoderaApp {
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::default())
-                .show(ui, |ui| self.canvas.ui(ui));
+                .show(ui, |ui| self.canvas_mut().ui(ui));
         });
+
+        self.poll_hidden_tabs(ui.ctx());
 
         let ctx = ui.ctx().clone();
         ui::windows::console::show(self, &ctx);
     }
+
+    fn poll_hidden_tabs(&mut self, ctx: &egui::Context) {
+        let active = self.active;
+
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index == active {
+                continue;
+            }
+
+            tab.canvas.engine.poll_processes();
+
+            if tab.canvas.engine.is_draining() {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl eframe::App for NoderaApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.darkened {
+            self.darkened = ui::titlebar::darken(frame);
+        }
+
         if !self.centered
             && let Some(command) = egui::ViewportCommand::center_on_screen(ctx)
         {
@@ -299,7 +459,7 @@ impl eframe::App for NoderaApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        WINDOW_BG.to_normalized_gamma_f32()
+        ui::theme::BG.to_normalized_gamma_f32()
     }
 }
 
@@ -321,5 +481,130 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event, egui::Event::Copy)));
         assert!(events.iter().any(|event| matches!(event, egui::Event::Cut)));
         assert!(!events.iter().any(|item| matches!(item, egui::Event::Paste(_))));
+    }
+
+    #[test]
+    fn a_new_tab_starts_empty_beside_the_others_and_takes_focus() {
+        let mut app = NoderaApp::headless();
+        let before = app.canvas().graph.nodes.len();
+
+        assert_eq!(app.tab_title(0), "Untitled");
+
+        app.new_tab();
+
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab(), 1);
+        assert_eq!(app.canvas().graph.nodes.len(), before);
+        assert!(app.project().is_none());
+        assert_eq!(app.tab_title(1), "Untitled");
+        assert_eq!(app.tab_title(9), "Untitled");
+
+        app.set_project(Some(std::path::PathBuf::from("somewhere/thing.nodera")));
+        assert_eq!(app.tab_title(1), "thing");
+
+        app.canvas_mut().graph.nodes.clear();
+
+        app.select_tab(0);
+        assert_eq!(app.canvas().graph.nodes.len(), before);
+        assert_eq!(app.tab_title(0), "Untitled");
+    }
+
+    #[test]
+    fn every_tab_keeps_its_own_project_and_history() {
+        let mut app = NoderaApp::headless();
+        let first = std::env::temp_dir().join(format!("nodera-tab-a-{}.nodera", std::process::id()));
+        let second = std::env::temp_dir().join(format!("nodera-tab-b-{}.nodera", std::process::id()));
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+
+        app.save(Some(first.clone()));
+        app.new_tab();
+        app.save(Some(second.clone()));
+
+        assert_eq!(app.project(), Some(second.as_path()));
+        assert!(app.tab_title(1).starts_with("nodera-tab-b-"));
+
+        app.canvas_mut().graph.nodes.clear();
+
+        assert!(app.canvas().graph.nodes.is_empty());
+
+        app.select_tab(0);
+
+        assert_eq!(app.project(), Some(first.as_path()));
+        assert_eq!(app.canvas().graph.nodes.len(), 3);
+        assert!(app.tab_title(0).starts_with("nodera-tab-a-"));
+        assert!(!app.can_undo());
+
+        let before = app.canvas().snapshot();
+
+        {
+            let canvas = app.canvas_mut();
+            let kind = canvas.registry.id_of("Clamp").expect("Clamp");
+
+            canvas.registry.instantiate(&mut canvas.graph, kind, (0.0, 0.0));
+        }
+
+        app.canvas_mut().commit(&before);
+
+        assert!(app.can_undo());
+        assert_eq!(app.canvas().graph.nodes.len(), 4);
+
+        app.select_tab(1);
+
+        assert!(!app.can_undo());
+        assert!(app.canvas().graph.nodes.is_empty());
+
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    #[test]
+    fn opening_a_file_focuses_its_tab_or_takes_a_new_one() {
+        let mut app = NoderaApp::headless();
+        let path = std::env::temp_dir().join(format!("nodera-open-{}.nodera", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        app.save(Some(path.clone()));
+        app.close();
+        app.open_file(path.clone());
+
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.project(), Some(path.as_path()));
+
+        app.new_tab();
+        app.open_file(path.clone());
+
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab(), 0);
+        assert_eq!(app.project(), Some(path.as_path()));
+
+        app.open_file(path.clone());
+
+        assert_eq!(app.tab_count(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn closing_a_tab_moves_the_focus_to_the_neighbour() {
+        let mut app = NoderaApp::headless();
+
+        app.new_tab();
+        app.new_tab();
+        assert_eq!(app.active_tab(), 2);
+
+        app.close_tab(0);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab(), 1);
+
+        app.select_tab(0);
+        app.close_tab(0);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab(), 0);
+
+        app.close_tab(0);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab(), 0);
+        assert!(app.project().is_none());
     }
 }

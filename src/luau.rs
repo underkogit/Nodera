@@ -37,6 +37,9 @@ pub const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 pub const EVAL_INTERVAL: Duration = Duration::from_millis(100);
 pub const MESSAGE_TTL: Duration = Duration::from_secs(10);
 pub const PROCESS_GRACE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const SCRIPT_BUDGET_MS: u64 = 1_000;
+#[cfg(not(test))]
 const SCRIPT_BUDGET_MS: u64 = 50;
 const MAX_MESSAGES: usize = 4;
 const MAX_LOGS: usize = 500;

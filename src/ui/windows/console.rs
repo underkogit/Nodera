@@ -8,7 +8,7 @@ pub fn show(app: &mut NoderaApp, ctx: &egui::Context) {
         return;
     }
 
-    let logs = app.canvas.engine.logs();
+    let logs = app.canvas().engine.logs();
     let title = t!("console.title").to_string();
     let mut open = true;
 
@@ -18,8 +18,8 @@ pub fn show(app: &mut NoderaApp, ctx: &egui::Context) {
         .min_width(320.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if widgets::button(ui, &t!("console.clear")).clicked() {
-                    app.canvas.engine.clear_logs();
+                if widgets::outline(ui, &t!("console.clear")).clicked() {
+                    app.canvas_mut().engine.clear_logs();
                 }
 
                 ui.label(t!("console.lines", count = logs.len()));
@@ -38,9 +38,9 @@ pub fn show(app: &mut NoderaApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     for (text, error) in &logs {
                         let color = if *error {
-                            egui::Color32::from_rgb(235, 140, 120)
+                            egui::Color32::from_rgb(0xd9, 0x8b, 0x7c)
                         } else {
-                            egui::Color32::from_rgb(200, 200, 205)
+                            crate::ui::theme::TEXT
                         };
 
                         ui.label(egui::RichText::new(text.as_str()).monospace().color(color));

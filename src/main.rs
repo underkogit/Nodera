@@ -110,6 +110,9 @@ mod tests {
         assert_eq!(t!("transport.idle"), "idle");
         assert_eq!(t!("menu.snap_position"), "Snap position");
         assert_eq!(t!("menu.snap_size"), "Snap size");
+        assert_eq!(t!("tab.untitled"), "Untitled");
+        assert_eq!(t!("tab.new"), "New tab");
+        assert_eq!(t!("tab.close"), "Close tab");
         assert_eq!(t!("console.title"), "Console");
         assert_eq!(t!("canvas.add_node"), "Add node");
         assert_eq!(t!("canvas.group", count = 2), "Group 2 node(s) into a node…");
@@ -136,6 +139,7 @@ mod tests {
 
         assert!(found.iter().any(|text| text == "File"), "{found:?}");
         assert!(found.iter().any(|text| text == "View"), "{found:?}");
+        assert!(found.iter().any(|text| text == "Untitled"), "{found:?}");
         assert!(found.iter().any(|text| text == "Play"), "{found:?}");
         assert!(found.iter().any(|text| text == "Stop"), "{found:?}");
         assert!(found.iter().any(|text| text == "Console"), "{found:?}");
@@ -143,11 +147,29 @@ mod tests {
     }
 
     #[test]
+    fn every_open_tab_is_drawn_in_the_top_bar() {
+        let mut app = app();
+        let single = texts(&run(&mut app, Vec::new()));
+        assert!(single.iter().any(|text| text == "Untitled"), "{single:?}");
+        assert!(!single.iter().any(|text| text == "two"), "{single:?}");
+
+        app.new_tab();
+        app.set_project(Some(std::path::PathBuf::from("demo/two.nodera")));
+
+        let found = texts(&run(&mut app, Vec::new()));
+
+        assert!(found.iter().any(|text| text == "Untitled"), "{found:?}");
+        assert!(found.iter().any(|text| text == "two"), "{found:?}");
+        assert!(found.iter().any(|text| text == "File"), "{found:?}");
+        assert!(found.iter().any(|text| text == "View"), "{found:?}");
+    }
+
+    #[test]
     fn the_view_menu_lists_both_grid_snaps() {
         let ctx = egui::Context::default();
         let mut app = app();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
-        app.canvas.state.snap_size = true;
+        app.canvas_mut().state.snap_size = true;
 
         let pass = |app: &mut NoderaApp, events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -199,27 +221,27 @@ mod tests {
         assert!(opened.iter().any(|text| text == "Snap size"), "{opened:?}");
         assert!(opened.iter().any(|text| text == "Console"), "{opened:?}");
         assert!(opened.iter().any(|text| text == "✓"), "{opened:?}");
-        assert!(!app.canvas.state.snap_position);
-        assert!(app.canvas.state.snap_size);
+        assert!(!app.canvas().state.snap_position);
+        assert!(app.canvas().state.snap_size);
     }
 
     #[test]
     fn the_view_menu_toggles_the_two_grid_snaps_separately() {
         let mut app = app();
 
-        assert!(!app.canvas.state.snap_position);
-        assert!(!app.canvas.state.snap_size);
+        assert!(!app.canvas().state.snap_position);
+        assert!(!app.canvas().state.snap_size);
 
         app.perform(app::Action::ToggleSnapPosition);
         app.perform(app::Action::ToggleSnapSize);
 
-        assert!(app.canvas.state.snap_position);
-        assert!(app.canvas.state.snap_size);
+        assert!(app.canvas().state.snap_position);
+        assert!(app.canvas().state.snap_size);
 
         app.perform(app::Action::ToggleSnapPosition);
 
-        assert!(!app.canvas.state.snap_position);
-        assert!(app.canvas.state.snap_size);
+        assert!(!app.canvas().state.snap_position);
+        assert!(app.canvas().state.snap_size);
     }
 
     #[test]
@@ -230,14 +252,14 @@ mod tests {
 
         app.save(Some(path.clone()));
         assert!(path.is_file());
-        assert_eq!(app.project.as_deref(), Some(path.as_path()));
+        assert_eq!(app.project(), Some(path.as_path()));
 
-        let nodes = app.canvas.graph.nodes.len();
+        let nodes = app.canvas().graph.nodes.len();
         app.load(&path);
 
-        assert_eq!(app.canvas.graph.nodes.len(), nodes);
-        assert_eq!(app.canvas.graph.links.len(), 2);
-        assert_eq!(app.canvas.graph.nodes[0].title, "Source");
+        assert_eq!(app.canvas().graph.nodes.len(), nodes);
+        assert_eq!(app.canvas().graph.links.len(), 2);
+        assert_eq!(app.canvas().graph.nodes[0].title, "Source");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -249,21 +271,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         app.save(Some(path.clone()));
-        app.canvas.play();
+        app.canvas_mut().play();
 
-        let ids: Vec<crate::graph::NodeId> = app.canvas.graph.nodes.iter().map(|node| node.id).collect();
+        let ids: Vec<crate::graph::NodeId> = app
+            .canvas()
+            .graph
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect();
 
         app.perform(app::Action::Close);
 
-        assert!(app.project.is_none());
-        assert!(app.canvas.graph.nodes.is_empty());
-        assert!(app.canvas.graph.links.is_empty());
-        assert!(app.canvas.engine.script_count() > 0);
-        assert!(!app.canvas.state.is_running());
+        assert!(app.project().is_none());
+        assert!(app.canvas().graph.nodes.is_empty());
+        assert!(app.canvas().graph.links.is_empty());
+        assert!(app.canvas().engine.script_count() > 0);
+        assert!(!app.canvas().state.is_running());
         assert!(!app.can_undo());
-        assert!(ids.iter().all(|id| app.canvas.engine.elements(*id).is_empty()));
-        assert!(ids.iter().all(|id| app.canvas.engine.duration(*id).is_none()));
-        assert!(!app.canvas.engine.logs().iter().any(|(text, _)| text.contains("saved")));
+        assert!(ids.iter().all(|id| app.canvas().engine.elements(*id).is_empty()));
+        assert!(ids.iter().all(|id| app.canvas().engine.duration(*id).is_none()));
+        assert!(
+            !app.canvas()
+                .engine
+                .logs()
+                .iter()
+                .any(|(text, _)| text.contains("saved"))
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -271,18 +305,18 @@ mod tests {
     #[test]
     fn a_run_reports_a_duration_for_every_node_and_for_the_whole_pass() {
         let mut app = app();
-        app.canvas.play();
+        app.canvas_mut().play();
 
         let durations: Vec<Option<f64>> = app
-            .canvas
+            .canvas()
             .graph
             .nodes
             .iter()
-            .map(|node| app.canvas.engine.duration(node.id))
+            .map(|node| app.canvas().engine.duration(node.id))
             .collect();
 
         assert!(durations.iter().all(Option::is_some), "{durations:?}");
-        assert!(app.canvas.state.elapsed_ms().is_some());
+        assert!(app.canvas().state.elapsed_ms().is_some());
 
         let output = run(&mut app, Vec::new());
         let labels = texts(&output);
@@ -293,22 +327,26 @@ mod tests {
     #[test]
     fn undo_and_redo_walk_the_edits() {
         let mut app = app();
-        let before = app.canvas.snapshot();
-        let kind = app.canvas.registry.id_of("Clamp").expect("Clamp");
-        app.canvas
-            .registry
-            .instantiate(&mut app.canvas.graph, kind, (10.0, 10.0));
-        app.canvas.commit(&before);
+        let before = app.canvas().snapshot();
+        let kind = app.canvas().registry.id_of("Clamp").expect("Clamp");
 
-        let grown = app.canvas.graph.nodes.len();
+        {
+            let canvas = app.canvas_mut();
+
+            canvas.registry.instantiate(&mut canvas.graph, kind, (10.0, 10.0));
+        }
+
+        app.canvas_mut().commit(&before);
+
+        let grown = app.canvas().graph.nodes.len();
         assert!(app.can_undo());
 
-        app.canvas.undo();
-        assert_eq!(app.canvas.graph.nodes.len(), grown - 1);
+        app.canvas_mut().undo();
+        assert_eq!(app.canvas().graph.nodes.len(), grown - 1);
         assert!(app.can_redo());
 
-        app.canvas.redo();
-        assert_eq!(app.canvas.graph.nodes.len(), grown);
+        app.canvas_mut().redo();
+        assert_eq!(app.canvas().graph.nodes.len(), grown);
     }
 
     #[test]
@@ -317,7 +355,7 @@ mod tests {
         let mut app = app();
         let path = std::env::temp_dir().join(format!("nodera-keys-{}.nodera", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        app.project = Some(path.clone());
+        app.set_project(Some(path.clone()));
 
         let mut opening = ctx.run_pass(Default::default(), |ctx| {
             app.shortcuts(ctx);
@@ -350,32 +388,32 @@ mod tests {
         };
 
         press(&mut app, egui::Key::A);
-        assert_eq!(app.canvas.state.selection.len(), 3);
+        assert_eq!(app.canvas().state.selection.len(), 3);
 
         press(&mut app, egui::Key::C);
-        assert!(app.canvas.state.clipboard.contains("|Source|"));
-        assert_eq!(app.canvas.graph.nodes.len(), 3);
+        assert!(app.canvas().state.clipboard.contains("|Source|"));
+        assert_eq!(app.canvas().graph.nodes.len(), 3);
 
         press(&mut app, egui::Key::X);
-        assert!(app.canvas.graph.nodes.is_empty());
-        assert!(app.canvas.graph.links.is_empty());
+        assert!(app.canvas().graph.nodes.is_empty());
+        assert!(app.canvas().graph.links.is_empty());
         assert!(app.can_undo());
 
         press(&mut app, egui::Key::V);
-        assert_eq!(app.canvas.graph.nodes.len(), 3);
-        assert_eq!(app.canvas.graph.links.len(), 2);
+        assert_eq!(app.canvas().graph.nodes.len(), 3);
+        assert_eq!(app.canvas().graph.links.len(), 2);
         assert!(app
-            .canvas
+            .canvas()
             .graph
             .nodes
             .iter()
             .all(|node| node.position.0.is_finite() && node.position.1.is_finite()));
 
         press(&mut app, egui::Key::Z);
-        assert!(app.canvas.graph.nodes.is_empty());
+        assert!(app.canvas().graph.nodes.is_empty());
 
-        app.canvas.state.clipboard.clear();
+        app.canvas_mut().state.clipboard.clear();
         press(&mut app, egui::Key::V);
-        assert!(app.canvas.graph.nodes.is_empty());
+        assert!(app.canvas().graph.nodes.is_empty());
     }
 }

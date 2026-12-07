@@ -8,7 +8,7 @@ const RUNNING: Color32 = Color32::from_rgb(0x6d, 0xd0, 0x8a);
 const IDLE: Color32 = Color32::from_rgb(0x77, 0x78, 0x80);
 
 pub fn indicator(app: &NoderaApp, ui: &mut egui::Ui) {
-    let (mut label, color) = match &app.canvas.state.run {
+    let (mut label, color) = match &app.canvas().state.run {
         Some(run) => {
             let (done, total) = run.progress();
 
@@ -20,7 +20,7 @@ pub fn indicator(app: &NoderaApp, ui: &mut egui::Ui) {
         None => (t!("transport.idle").to_string(), IDLE),
     };
 
-    if let Some(ms) = app.canvas.state.elapsed_ms() {
+    if let Some(ms) = app.canvas().state.elapsed_ms() {
         label.push_str(&t!("transport.elapsed", ms = format!("{ms:.1}")));
     }
 

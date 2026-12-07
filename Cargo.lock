@@ -13,6 +13,7 @@ dependencies = [
  "libloading 0.9.1",
  "log",
  "mlua",
+ "raw-window-handle",
  "rayon",
  "regex",
  "rfd",

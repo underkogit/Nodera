@@ -6,8 +6,8 @@ use crate::ui::widgets;
 pub fn menu(app: &mut NoderaApp, ui: &mut egui::Ui) {
     let mut action = None;
     let shown = app.console;
-    let snap_position = app.canvas.state.snap_position;
-    let snap_size = app.canvas.state.snap_size;
+    let snap_position = app.canvas().state.snap_position;
+    let snap_size = app.canvas().state.snap_size;
 
     widgets::menu_button(ui, &t!("menu.view"), |ui| {
         if widgets::action(ui, &t!("menu.console"), "", shown) {

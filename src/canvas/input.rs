@@ -524,6 +524,7 @@ fn update_cursor(state: &CanvasState, ui: &mut egui::Ui, response: &Response) {
         DragMode::ResizeNode { handle, .. } => resize_cursor(handle),
         DragMode::Select { .. } => CursorIcon::Crosshair,
         DragMode::NewLink { .. } => CursorIcon::Crosshair,
+        DragMode::None if !response.hovered() => return,
         DragMode::None => {
             if state.hovered_port.is_some() {
                 CursorIcon::PointingHand

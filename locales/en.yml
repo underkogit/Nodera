@@ -18,6 +18,10 @@ keys:
   save_as: Ctrl+Shift+S
   undo: Ctrl+Z
   redo: Ctrl+Y
+tab:
+  untitled: Untitled
+  new: New tab
+  close: Close tab
 transport:
   play: Play
   stop: Stop
@@ -71,6 +75,7 @@ error:
 message:
   project_saved: "project saved: %{path}"
   project_opened: project opened
+  project_focused: "project is already open, switched to its tab: %{path}"
   project_closed: project closed, memory cleared
   project_loaded: "project: %{count} node(s) loaded"
   missing_types: "missing types: %{list}"

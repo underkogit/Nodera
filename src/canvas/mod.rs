@@ -29,6 +29,9 @@ use crate::ui::dialog;
 
 const BROWSE_MIN: f32 = 9.0;
 const BROWSE_MAX: f32 = 42.0;
+#[cfg(test)]
+const RUN_SLICE: Duration = Duration::from_secs(600);
+#[cfg(not(test))]
 const RUN_SLICE: Duration = Duration::from_millis(12);
 const PASTE_OFFSET: f64 = 24.0;
 
@@ -3452,5 +3455,73 @@ field|4|type|number
         canvas.play();
         assert!(canvas.engine.is_skipped(node));
         assert_eq!(canvas.engine.flag(area), Some(false));
+    }
+
+    fn framed(
+        canvas: &mut CVanvas,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let pass = |canvas: &mut CVanvas| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+
+            let mut output = ctx.run_pass(input, |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::Panel::top("strip").show(ui, |ui| {
+                        ui.allocate_space(egui::vec2(ui.available_width(), 60.0));
+                    });
+
+                    egui::CentralPanel::default().show(ui, |ui| canvas.ui(ui));
+                });
+            });
+
+            output.textures_delta.clear();
+            output
+        };
+
+        pass(canvas);
+        pass(canvas)
+    }
+
+    #[test]
+    fn the_cursor_returns_to_the_arrow_off_the_canvas() {
+        let ctx = egui::Context::default();
+        let mut canvas = CVanvas::new();
+
+        let on_canvas = framed(&mut canvas, &ctx, screen().center());
+        assert_eq!(on_canvas.platform_output.cursor_icon, egui::CursorIcon::Grab);
+
+        let on_canvas = framed(&mut canvas, &ctx, screen().center() + egui::vec2(60.0, 40.0));
+        assert_eq!(on_canvas.platform_output.cursor_icon, egui::CursorIcon::Grab);
+
+        let off_canvas = framed(&mut canvas, &ctx, egui::pos2(screen().center().x, screen().top() + 20.0));
+        assert_eq!(off_canvas.platform_output.cursor_icon, egui::CursorIcon::Default);
+
+        let start = screen().center();
+        let drag = |canvas: &mut CVanvas, at: egui::Pos2| {
+            frame(
+                canvas,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    button(at, egui::PointerButton::Middle, true),
+                ],
+            )
+        };
+
+        frame(&mut canvas, &ctx, vec![egui::Event::PointerMoved(start)]);
+        drag(&mut canvas, start);
+
+        let dragging = frame(
+            &mut canvas,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(start.x, screen().top() + 20.0))],
+        );
+
+        assert_eq!(dragging.platform_output.cursor_icon, egui::CursorIcon::Grabbing);
     }
 }

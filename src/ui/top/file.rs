@@ -25,11 +25,11 @@ pub fn menu(app: &mut NoderaApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        if widgets::action(ui, &t!("menu.undo"), &t!("keys.undo"), !app.can_undo()) {
+        if widgets::action(ui, &t!("menu.undo"), &t!("keys.undo"), false) {
             action = Some(Action::Undo);
         }
 
-        if widgets::action(ui, &t!("menu.redo"), &t!("keys.redo"), !app.can_redo()) {
+        if widgets::action(ui, &t!("menu.redo"), &t!("keys.redo"), false) {
             action = Some(Action::Redo);
         }
 

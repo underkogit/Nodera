@@ -4,7 +4,7 @@ pub mod stop;
 
 use crate::app::NoderaApp;
 
-const PAD: f32 = 6.0;
+const PAD: f32 = 2.0;
 const GAP: f32 = 12.0;
 
 struct Row {
@@ -30,11 +30,11 @@ pub fn bar(app: &mut NoderaApp, ui: &mut egui::Ui) -> egui::Rect {
     ui.add_space(PAD);
 
     if row.inner.play.clicked() {
-        app.canvas.play();
+        app.canvas_mut().play();
     }
 
     if row.inner.stop.clicked() {
-        app.canvas.stop();
+        app.canvas_mut().stop();
     }
 
     row.response.rect
@@ -110,17 +110,16 @@ mod tests {
     fn the_bar_paints_no_panel_background() {
         let ctx = egui::Context::default();
         let mut app = NoderaApp::headless();
-        let mut fill = egui::Color32::TRANSPARENT;
 
         let mut output = ctx.run_pass(input(), |ctx| {
-            ctx.root_ui(|ui| {
-                fill = ui.style().visuals.panel_fill;
-
-                app.draw(ui);
-            });
+            ctx.root_ui(|ui| app.draw(ui));
         });
 
         output.textures_delta.clear();
+
+        let fill = ctx.style_of(egui::Theme::Dark).visuals.panel_fill;
+
+        assert_eq!(fill, crate::ui::theme::PANEL);
 
         let strip = egui::Rect::from_min_max(
             egui::pos2(screen().left(), screen().bottom() - 40.0),
